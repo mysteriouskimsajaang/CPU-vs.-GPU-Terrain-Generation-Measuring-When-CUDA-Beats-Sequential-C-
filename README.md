@@ -6,9 +6,9 @@
 
 This README has three parts, newest first:
 
-- [Final report (Milestone #3)](#final-report-milestone-3-week-13): the finished project and all final results
-- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10): what was built and measured at the mid-milestone
-- [Original proposal (Revised Milestone #1)](#original-proposal-revised-milestone-1): our approved plan
+- [Final report (Milestone #3)](#final-report-milestone-3-week-13)
+- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10)
+- [Original proposal (Revised Milestone #1)](#original-proposal-revised-milestone-1)
 
 How to build and run the program: [`SETUP.md`](SETUP.md)
 
@@ -537,7 +537,16 @@ In general, the GPU is best when there is a lot of the same, independent work, l
 
 ## 10. AI usage declaration
 
-*(to be added)*
+We used the following AI tools in this project:
+
+| Tool | What we used it for |
+|---|---|
+| Claude (Anthropic) | Reviewing the repo against the project requirements; verifying our C++ and CUDA syntax while refactoring the test harness, timing loop and CSV output code in src/main.cu; writing viewer/plots.py and SETUP.md; drafting the mid-project update from our raw result files; creating graphs and diagrams to help us understand the results; helping us when we ran into compilation errors; answering our questions about mismatched columns between the CPU and GPU results; helping us turn the terrain output into 3D-printable models; drafting parts of the final report and checking it against our results; and fact-checking concepts. |
+| Gemini (Google) | Double-checking CUDA API and OpenMP #pragma syntax whenever we ran into compiler errors or unexpected behavior; helping us understand why CPU and GPU floating-point outputs slightly differed during early prototyping (which led us to specify --fmad=false in our proposal), and why PCIe memory transfers dominated our GTX 1660 SUPER runtime; generating initial 3D plotting boilerplate for viewer/viewer.py; refining and proofreading our Milestone #1 proposal and this update.|
+
+The terrain math in `src/terrain.h` and the height kernel's design (one thread per column with a bounds check) were not changed by the Claude-assisted work above. All builds and measurements were run by the group on the test PC in section 2.
+
+---
 
 ## 11. References
 
