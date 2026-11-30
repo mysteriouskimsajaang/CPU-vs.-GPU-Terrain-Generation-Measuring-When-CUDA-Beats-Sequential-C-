@@ -9,6 +9,8 @@
 //   bench   : RQ1/RQ4 - timing on the benchmark sizes               -> benchmark_sizes.csv
 //   octaves : RQ2 - timing with 1, 2, 4, 6, 8 octaves (hilly)       -> benchmark_octaves.csv
 //   blocks  : RQ3 - timing with different threads per block         -> benchmark_blocks.csv
+//   stats   : GPU statistics, atomics vs. shared-memory reduction    -> benchmark_stats.csv
+//             ("test" also checks both stats versions against the CPU -> correctness_stats.csv)
 //   (test, bench, octaves and blocks run every GPU version in BENCH_VARIANTS:
 //    gpu_global, gpu_constant, gpu_shared)
 //
@@ -46,6 +48,7 @@
 #include <string>
 #include <thread>
 #include <algorithm>
+#include <climits>
 
 // Creating the "results" folder (works without C++17)
 #ifdef _WIN32
@@ -200,7 +203,8 @@ int cpuThreads() {
 }
 
 // ---------------------------------------------------------------------------
-// E. Statistics (CPU reference; the GPU reduction comes in Week 13)
+// E. Statistics (CPU reference; the GPU versions are statsKernelAtomic and
+//    statsKernelReduce further down, and must give exactly these numbers)
 // ---------------------------------------------------------------------------
 struct Stats {
     int hmin, hmax;
@@ -209,6 +213,7 @@ struct Stats {
     int dmax;
     double davg;
     long long clamped;
+    long long dsum;    // sum of all steps (davg = dsum / columns)
 };
 
 Stats computeStats(const int* h, int W, int H) {
@@ -229,6 +234,7 @@ Stats computeStats(const int* h, int W, int H) {
         }
     }
     double n = (double)W * H;
+    s.dsum = dsum;
     s.havg = s.hsum / n;
     s.davg = dsum / n;
     return s;
@@ -318,6 +324,17 @@ std::vector<double> timeCPU(F fn) {
 #define CUDA_CHECK(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) { \
     LOG("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 
+// Result of the GPU statistics kernels (see statsKernelAtomic / statsKernelReduce).
+// The sums are 64-bit: at 4097 x 4097 the height sum is over 1 billion and
+// could pass the 32-bit limit (2,147,483,647) for tall terrain.
+// They are unsigned because CUDA's 64-bit atomicAdd is unsigned; a negative
+// height is added as its two's-complement value, and reading the total back
+// as a signed long long gives the correct signed sum.
+struct GpuStatsOut {
+    int hmin, hmax, dmax, pad;
+    unsigned long long hsum, dsum, clamped;
+};
+
 // GPU version 1: lookup table in global memory, one thread per column.
 __global__ void terrainKernelGlobal(int* out, int W, int H, int x0, int z0,
                                     TerrainParams p, const uint8_t* perm) {
@@ -371,6 +388,104 @@ __global__ void terrainKernelShared(int* out, int W, int H, int x0, int z0,
         out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, s_perm);
 }
 
+// ---------------------------------------------------------------------------
+// GPU statistics: lowest, highest and total height, clamped columns, and
+// smoothness (steepest step dmax and the sum of all steps, for the average).
+// These run AFTER a height kernel and read the finished height array that is
+// already on the GPU (d_out), so a neighbour's height is always ready and no
+// synchronisation between blocks is needed. Only the few result numbers are
+// copied back, not the whole map.
+// One thread per column; 1D blocks of STATS_THREADS over the flat array
+// (column i is at x = i % W, z = i / W).
+// ---------------------------------------------------------------------------
+const int STATS_THREADS = 256;   // must be a power of two (halving loop below)
+
+// Smoothness step of one column: the larger height difference to the column
+// on its right and the column below it (only neighbours that exist).
+// Same rule as computeStats on the CPU.
+__device__ inline int stepAt(const int* h, int W, int H, int x, int z, int v) {
+    int d = 0;
+    if (x + 1 < W) d = max(d, abs(v - h[(size_t)z * W + x + 1]));
+    if (z + 1 < H) d = max(d, abs(v - h[(size_t)(z + 1) * W + x]));
+    return d;
+}
+
+// Stats version 1: atomics only. Every thread adds its own column straight
+// into the single global result. Atomic operations make the read-change-write
+// one step, so two threads can never overwrite each other's update. Simple,
+// but about a million threads queue up on the same few addresses.
+__global__ void statsKernelAtomic(const int* h, int W, int H, GpuStatsOut* out) {
+    size_t n = (size_t)W * H;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;          // OK here: this kernel has no __syncthreads()
+    int x = (int)(i % W), z = (int)(i / W);
+    int v = h[i];
+    int d = stepAt(h, W, H, x, z, v);
+    atomicMin(&out->hmin, v);
+    atomicMax(&out->hmax, v);
+    atomicAdd(&out->hsum, (unsigned long long)(long long)v);
+    atomicMax(&out->dmax, d);
+    atomicAdd(&out->dsum, (unsigned long long)d);
+    if (v == HEIGHT_MIN || v == HEIGHT_MAX) atomicAdd(&out->clamped, 1ULL);
+}
+
+// Stats version 2: shared-memory reduction, then ONE set of atomics per block.
+// Step 1: each thread puts its column's values in shared memory. A thread
+//         past the end of the world puts NEUTRAL values that cannot change
+//         the answer (INT_MAX for min, INT_MIN for max, 0 for sums and dmax).
+// Step 2: halving loop. 256 values -> 128 -> 64 -> ... -> 1: in each round,
+//         thread t combines its value with the one at t + s. __syncthreads()
+//         after every round so nobody reads a value that is still changing.
+// Step 3: thread 0 adds the block's result to the global one with atomics.
+// Partial blocks: there is NO early return. Every thread must reach every
+// __syncthreads(), otherwise the block can hang. That is why threads without
+// a column stay in and use neutral values instead of leaving.
+__global__ void statsKernelReduce(const int* h, int W, int H, GpuStatsOut* out) {
+    __shared__ int       sMin[STATS_THREADS], sMax[STATS_THREADS], sDmax[STATS_THREADS];
+    __shared__ long long sSum[STATS_THREADS], sDsum[STATS_THREADS], sClamp[STATS_THREADS];
+
+    int t = threadIdx.x;
+    size_t n = (size_t)W * H;
+    size_t i = (size_t)blockIdx.x * blockDim.x + t;
+
+    // Step 1
+    if (i < n) {
+        int x = (int)(i % W), z = (int)(i / W);
+        int v = h[i];
+        int d = stepAt(h, W, H, x, z, v);
+        sMin[t] = v;  sMax[t] = v;  sSum[t] = v;
+        sDmax[t] = d; sDsum[t] = d;
+        sClamp[t] = (v == HEIGHT_MIN || v == HEIGHT_MAX) ? 1 : 0;
+    } else {                     // no column: neutral values
+        sMin[t] = INT_MAX; sMax[t] = INT_MIN; sSum[t] = 0;
+        sDmax[t] = 0;      sDsum[t] = 0;      sClamp[t] = 0;
+    }
+    __syncthreads();
+
+    // Step 2
+    for (int s = STATS_THREADS / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            sMin[t]   = min(sMin[t], sMin[t + s]);
+            sMax[t]   = max(sMax[t], sMax[t + s]);
+            sSum[t]  += sSum[t + s];
+            sDmax[t]  = max(sDmax[t], sDmax[t + s]);
+            sDsum[t] += sDsum[t + s];
+            sClamp[t] += sClamp[t + s];
+        }
+        __syncthreads();
+    }
+
+    // Step 3
+    if (t == 0) {
+        atomicMin(&out->hmin, sMin[0]);
+        atomicMax(&out->hmax, sMax[0]);
+        atomicAdd(&out->hsum, (unsigned long long)sSum[0]);
+        atomicMax(&out->dmax, sDmax[0]);
+        atomicAdd(&out->dsum, (unsigned long long)sDsum[0]);
+        atomicAdd(&out->clamped, (unsigned long long)sClamp[0]);
+    }
+}
+
 // Tiny kernel used once to check that --fmad=false is really on (see checkFmad).
 __global__ void fmaProbeKernel(float a, float b, float c, float* out) {
     *out = a * b + c;
@@ -381,9 +496,11 @@ __global__ void fmaProbeKernel(float a, float b, float c, float* out) {
 struct GpuBuffers {
     int* d_out = nullptr;
     uint8_t* d_perm = nullptr;
+    GpuStatsOut* d_stats = nullptr;
     size_t capacity = 0;     // in columns
     void ensure(size_t columns) {
-        if (!d_perm) CUDA_CHECK(cudaMalloc((void**)&d_perm, 512));
+        if (!d_perm)  CUDA_CHECK(cudaMalloc((void**)&d_perm, 512));
+        if (!d_stats) CUDA_CHECK(cudaMalloc((void**)&d_stats, sizeof(GpuStatsOut)));
         if (columns <= capacity) return;
         if (d_out) CUDA_CHECK(cudaFree(d_out));
         CUDA_CHECK(cudaMalloc((void**)&d_out, (columns + CANARY_INTS) * sizeof(int)));
@@ -392,7 +509,8 @@ struct GpuBuffers {
     void release() {
         if (d_out) cudaFree(d_out);
         if (d_perm) cudaFree(d_perm);
-        d_out = nullptr; d_perm = nullptr; capacity = 0;
+        if (d_stats) cudaFree(d_stats);
+        d_out = nullptr; d_perm = nullptr; d_stats = nullptr; capacity = 0;
     }
 };
 
@@ -462,6 +580,43 @@ GpuTiming gpuGenerate(Gpu& g, int variant, Block b, int W, int H, int x0, int z0
     CUDA_CHECK(cudaEventElapsedTime(&t.h2dMs,    g.ev[0], g.ev[1]));
     CUDA_CHECK(cudaEventElapsedTime(&t.kernelMs, g.ev[1], g.ev[2]));
     CUDA_CHECK(cudaEventElapsedTime(&t.d2hMs,    g.ev[2], g.ev[3]));
+    CUDA_CHECK(cudaEventElapsedTime(&t.totalMs,  g.ev[0], g.ev[3]));
+    return t;
+}
+
+// Runs one stats version on the heights already in d_out (W x H) and fills s.
+//   kernelMs = the stats kernel only
+//   totalMs  = reset the result + kernel + copy the result back (a few bytes)
+enum StatsMethod { STATS_ATOMIC = 0, STATS_REDUCE = 1 };
+inline const char* statsName(int m) { return m == STATS_ATOMIC ? "stats_atomic" : "stats_reduce"; }
+const int STATS_METHODS[] = {STATS_ATOMIC, STATS_REDUCE};
+
+struct StatsTiming { float kernelMs, totalMs; };
+
+StatsTiming gpuStats(Gpu& g, int method, int W, int H, Stats& s) {
+    size_t n = (size_t)W * H;
+    GpuStatsOut start = {INT_MAX, INT_MIN, 0, 0, 0ULL, 0ULL, 0ULL}, r;
+    int blocks = (int)((n + STATS_THREADS - 1) / STATS_THREADS);   // round up
+
+    CUDA_CHECK(cudaEventRecord(g.ev[0]));
+    CUDA_CHECK(cudaMemcpy(g.buf.d_stats, &start, sizeof(start), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaEventRecord(g.ev[1]));
+    if (method == STATS_ATOMIC)
+        statsKernelAtomic<<<blocks, STATS_THREADS>>>(g.buf.d_out, W, H, g.buf.d_stats);
+    else
+        statsKernelReduce<<<blocks, STATS_THREADS>>>(g.buf.d_out, W, H, g.buf.d_stats);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(g.ev[2]));
+    CUDA_CHECK(cudaMemcpy(&r, g.buf.d_stats, sizeof(r), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaEventRecord(g.ev[3]));
+    CUDA_CHECK(cudaEventSynchronize(g.ev[3]));
+
+    s.hmin = r.hmin;  s.hmax = r.hmax;  s.dmax = r.dmax;
+    s.hsum = (long long)r.hsum;  s.dsum = (long long)r.dsum;  s.clamped = (long long)r.clamped;
+    s.havg = s.hsum / (double)n;  s.davg = s.dsum / (double)n;
+
+    StatsTiming t;
+    CUDA_CHECK(cudaEventElapsedTime(&t.kernelMs, g.ev[1], g.ev[2]));
     CUDA_CHECK(cudaEventElapsedTime(&t.totalMs,  g.ev[0], g.ev[3]));
     return t;
 }
@@ -924,13 +1079,155 @@ void runBenchBlocks(Gpu& gpu) {
 }
 
 // ---------------------------------------------------------------------------
+// Stats correctness: both GPU stats versions must give EXACTLY the CPU's
+// numbers (lowest, highest, sum, steepest step, sum of steps, clamped) on
+// every edge-case size, seed, origin and terrain type. All are integers, so
+// the order in which threads add them up cannot change the answer.
+// ---------------------------------------------------------------------------
+void runStatsTests(Gpu& gpu) {
+#ifndef __CUDACC__
+    (void)gpu;
+    LOG("\n[test] Stats tests need the CUDA build. Skipped.\n");
+#else
+    LOG("\n=== Correctness tests: GPU statistics vs. CPU computeStats ===\n");
+    LOG("Each case: lowest, highest, sum, steepest step, sum of steps and clamped count\n");
+    LOG("must be exactly equal to the CPU. %d threads per block, 1 thread per column.\n\n", STATS_THREADS);
+    FILE* csv = openOut("correctness_stats.csv");
+    fprintf(csv, "width,height,columns,seed,x0,z0,type,method,blocks,threads_launched,idle_threads,"
+                 "cpu_hmin,gpu_hmin,cpu_hmax,gpu_hmax,cpu_hsum,gpu_hsum,cpu_dmax,gpu_dmax,"
+                 "cpu_dsum,gpu_dsum,cpu_clamped,gpu_clamped,pass\n");
+    LOG("%11s %8s %12s %8s %7s %9s\n", "size", "blocks", "threads", "idle", "cases", "passed");
+    uint64_t seeds[] = {SEED_MAIN, SEED_TEST};
+    int total = 0, passed = 0;
+    for (auto sz : EDGE_SIZES) {
+        size_t n = (size_t)sz.w * sz.h;
+        long long blocks = (long long)((n + STATS_THREADS - 1) / STATS_THREADS);
+        long long launched = blocks * STATS_THREADS;
+        std::vector<int> cpu(n), gpuOut(n);
+        int cases = 0, ok_ = 0;
+        for (uint64_t seed : seeds) {
+            uint8_t perm[512];
+            buildPermutation(seed, perm);
+            for (auto o : ORIGINS) {
+                for (int type = 0; type < 3; type++) {
+                    TerrainParams p = makePreset(type);
+                    cpuGenerate(sz.w, sz.h, o.x0, o.z0, p, perm, cpu.data());
+                    Stats c = computeStats(cpu.data(), sz.w, sz.h);
+                    // Put the heights on the GPU (d_out). The height tests already
+                    // showed these are identical to the CPU heights.
+                    gpuGenerate(gpu, GPU_GLOBAL, BASELINE_BLOCK, sz.w, sz.h, o.x0, o.z0, p, perm,
+                                gpuOut.data());
+                    for (int m : STATS_METHODS) {
+                        Stats g;
+                        gpuStats(gpu, m, sz.w, sz.h, g);
+                        bool ok = gpuOut == cpu &&
+                                  g.hmin == c.hmin && g.hmax == c.hmax && g.hsum == c.hsum &&
+                                  g.dmax == c.dmax && g.dsum == c.dsum && g.clamped == c.clamped;
+                        total++; passed += ok; cases++; ok_ += ok;
+                        fprintf(csv, "%d,%d,%llu,%llu,%d,%d,%s,%s,%lld,%lld,%lld,"
+                                     "%d,%d,%d,%d,%lld,%lld,%d,%d,%lld,%lld,%lld,%lld,%d\n",
+                                sz.w, sz.h, (unsigned long long)n, (unsigned long long)seed, o.x0, o.z0,
+                                typeName(type), statsName(m), blocks, launched, launched - (long long)n,
+                                c.hmin, g.hmin, c.hmax, g.hmax, c.hsum, g.hsum, c.dmax, g.dmax,
+                                c.dsum, g.dsum, c.clamped, g.clamped, ok);
+                        if (!ok)
+                            LOG("  FAIL %dx%d seed=%llu origin=(%d,%d) %s %s: min %d/%d max %d/%d "
+                                "sum %lld/%lld dmax %d/%d dsum %lld/%lld clamped %lld/%lld (cpu/gpu)\n",
+                                sz.w, sz.h, (unsigned long long)seed, o.x0, o.z0, typeName(type),
+                                statsName(m), c.hmin, g.hmin, c.hmax, g.hmax, c.hsum, g.hsum,
+                                c.dmax, g.dmax, c.dsum, g.dsum, c.clamped, g.clamped);
+                    }
+                }
+            }
+        }
+        char sizeStr[32];
+        snprintf(sizeStr, sizeof(sizeStr), "%d x %d", sz.w, sz.h);
+        LOG("%11s %8lld %12lld %8lld %7d %9d\n", sizeStr, blocks, launched, launched - (long long)n,
+            cases, ok_);
+        fflush(csv);
+    }
+    fclose(csv);
+    LOG("\nPassed %d / %d stats cases (both versions: %s and %s).\n", passed, total,
+        statsName(STATS_ATOMIC), statsName(STATS_REDUCE));
+    LOG("Saved correctness_stats.csv.\n");
+#endif
+}
+
+// Stats timing: atomics vs. reduction, and both vs. the CPU path
+// (copy all heights back, then computeStats on one CPU core). Hilly type.
+void runBenchStats(Gpu& gpu) {
+#ifndef __CUDACC__
+    (void)gpu;
+    LOG("\n[stats] Needs the CUDA build. Skipped.\n");
+#else
+    LOG("\n=== Benchmark: GPU statistics (atomics vs. shared-memory reduction) - hilly ===\n");
+    FILE* csv = openOut("benchmark_stats.csv");
+    fprintf(csv, "type,width,height,columns,method,threads_per_block,runs,"
+                 "kernel_median_ms,kernel_min_ms,kernel_sd_ms,total_median_ms,"
+                 "cpu_stats_median_ms,heights_d2h_median_ms,"
+                 "speedup_vs_cpu_stats,speedup_vs_copy_plus_cpu,speedup_reduce_vs_atomic_kernel\n");
+    uint8_t perm[512];
+    buildPermutation(SEED_MAIN, perm);
+    TerrainParams p = makePreset(HILLY);
+    LOG("%11s %-13s %11s %11s %11s %11s %10s %12s\n", "size", "method", "kernel", "GPU total",
+        "CPU stats", "copy back", "x CPU", "x copy+CPU");
+    for (auto sz : BENCH_SIZES) {
+        size_t n = (size_t)sz.w * sz.h;
+        std::vector<int> h(n);
+        cpuGenerate(sz.w, sz.h, 0, 0, p, perm, h.data());
+
+        // CPU path: computeStats on 1 core (heights already on the CPU)
+        TimeStats cpuT = summarize(timeCPU([&] { volatile long long k = computeStats(h.data(), sz.w, sz.h).hsum; (void)k; }));
+
+        // Copying the heights back is what the CPU path would need first
+        warmUpGPU(gpu, p, perm);
+        std::vector<double> d2h;
+        for (int i = 0; i < WARMUP_RUNS + TIMED_RUNS; i++) {
+            GpuTiming g = gpuGenerate(gpu, GPU_GLOBAL, BASELINE_BLOCK, sz.w, sz.h, 0, 0, p, perm, h.data());
+            if (i >= WARMUP_RUNS) d2h.push_back(g.d2hMs);
+        }
+        TimeStats d2hT = summarize(d2h);
+        // d_out now holds this size's heights; the stats kernels only read it.
+
+        double atomicKernelMed = 0;
+        for (int m : STATS_METHODS) {
+            Stats s;
+            for (int i = 0; i < WARMUP_RUNS; i++) gpuStats(gpu, m, sz.w, sz.h, s);
+            std::vector<double> tk, tt;
+            for (int i = 0; i < TIMED_RUNS; i++) {
+                StatsTiming t = gpuStats(gpu, m, sz.w, sz.h, s);
+                tk.push_back(t.kernelMs); tt.push_back(t.totalMs);
+            }
+            TimeStats k = summarize(tk), t = summarize(tt);
+            if (m == STATS_ATOMIC) atomicKernelMed = k.med;
+            double xCpu = cpuT.med / t.med, xCopyCpu = (d2hT.med + cpuT.med) / t.med;
+            fprintf(csv, "hilly,%d,%d,%llu,%s,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,",
+                    sz.w, sz.h, (unsigned long long)n, statsName(m), STATS_THREADS, TIMED_RUNS,
+                    k.med, k.mn, k.sd, t.med, cpuT.med, d2hT.med, xCpu, xCopyCpu);
+            if (m == STATS_REDUCE) fprintf(csv, "%.4f\n", atomicKernelMed / k.med);
+            else                   fprintf(csv, "\n");
+            char sizeStr[32];
+            snprintf(sizeStr, sizeof(sizeStr), "%d x %d", sz.w, sz.h);
+            LOG("%11s %-13s %8.4f ms %8.4f ms %8.4f ms %8.4f ms %9.1fx %11.1fx\n", sizeStr, statsName(m),
+                k.med, t.med, cpuT.med, d2hT.med, xCpu, xCopyCpu);
+        }
+        fflush(csv);
+    }
+    fclose(csv);
+    LOG("Medians of %d runs. \"x CPU\" = CPU computeStats / GPU stats total.\n", TIMED_RUNS);
+    LOG("\"x copy+CPU\" = (copy all heights back + CPU computeStats) / GPU stats total.\n");
+    LOG("Saved benchmark_stats.csv.\n");
+#endif
+}
+
+// ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "all";
-    const char* known[] = {"all", "maps", "test", "bench", "octaves", "blocks"};
+    const char* known[] = {"all", "maps", "test", "bench", "octaves", "blocks", "stats"};
     bool ok = false;
     for (const char* k : known) ok = ok || mode == k;
     if (!ok) {
-        printf("Unknown mode \"%s\". Use one of: maps, test, bench, octaves, blocks (or nothing for all).\n",
+        printf("Unknown mode \"%s\". Use one of: maps, test, bench, octaves, blocks, stats (or nothing for all).\n",
                mode.c_str());
         return 1;
     }
@@ -945,10 +1242,11 @@ int main(int argc, char** argv) {
     LOG("Results folder     : %s\n", g_outDir.c_str());
 
     if (mode == "maps"    || mode == "all") runMaps(gpu);
-    if (mode == "test"    || mode == "all") runTests(gpu);
+    if (mode == "test"    || mode == "all") { runTests(gpu); runStatsTests(gpu); }
     if (mode == "bench"   || mode == "all") runBenchSizes(gpu);
     if (mode == "octaves" || mode == "all") runBenchOctaves(gpu);
     if (mode == "blocks"  || mode == "all") runBenchBlocks(gpu);
+    if (mode == "stats"   || mode == "all") runBenchStats(gpu);
 
 #ifdef __CUDACC__
     gpuShutdown(gpu);
