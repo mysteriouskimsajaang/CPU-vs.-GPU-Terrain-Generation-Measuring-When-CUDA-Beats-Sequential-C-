@@ -35,7 +35,7 @@ try:
     grid["height"] = h.ravel(order="F")
     plotter = pv.Plotter(window_size=(1200, 800))
     plotter.add_mesh(grid, scalars="height", cmap="jet", show_scalar_bar=True)
-    plotter.set_scale(zscale=4)   # terrain is ~1000 wide but only ~100 tall
+    plotter.set_scale(zscale=1)   # terrain is ~1000 wide but only ~100 tall
     plotter.add_title(path)
     plotter.show()
 except ImportError:

@@ -1,4 +1,4 @@
-// main.cu - CPU vs. GPU terrain generation (Week 10 milestone version)
+// main.cu - CPU vs. GPU terrain generation (Week 13 final version)
 //
 // Modes (pass one as the command argument; no argument runs all of them):
 //   maps    : saves heightmaps (.bin for the 3D viewer, .bmp picture) and
@@ -9,6 +9,8 @@
 //   bench   : RQ1/RQ4 - timing on the benchmark sizes               -> benchmark_sizes.csv
 //   octaves : RQ2 - timing with 1, 2, 4, 6, 8 octaves (hilly)       -> benchmark_octaves.csv
 //   blocks  : RQ3 - timing with different threads per block         -> benchmark_blocks.csv
+//   (test, bench, octaves and blocks run every GPU version in BENCH_VARIANTS:
+//    gpu_global, gpu_constant, gpu_shared)
 //
 // Every mode also writes environment.txt (what PC and software ran this) and
 // log_<mode>.txt (a copy of everything printed), so the results can be read on
@@ -99,16 +101,24 @@ const Size OCTAVE_SWEEP_SIZE  = {1024, 1024};
 const Block BLOCK_SWEEP[]       = {{8, 8}, {16, 16}, {32, 16}, {32, 32}};
 const Size  BLOCK_SWEEP_SIZES[] = {{1024, 1024}, {4096, 4096}};
 
-// GPU versions. Week 13 adds GPU_CONSTANT and GPU_SHARED here.
-enum GpuVariant { GPU_GLOBAL = 0 };
+// GPU versions. They compute exactly the same heights; they differ only in
+// WHERE the 512-byte lookup table (perm) is kept while the kernel runs (RQ3).
+//   GPU_GLOBAL   : global memory   (large, slow, cached in L1/L2)
+//   GPU_CONSTANT : constant memory (64 KB, read-only, has its own cache;
+//                  fastest when all 32 threads of a warp read the SAME entry)
+//   GPU_SHARED   : shared memory   (on-chip, very fast, one copy per block;
+//                  the block loads it from global memory first)
+enum GpuVariant { GPU_GLOBAL = 0, GPU_CONSTANT = 1, GPU_SHARED = 2 };
 inline const char* variantName(int v) {
     switch (v) {
-        case GPU_GLOBAL: return "gpu_global";
-        default:         return "gpu_unknown";
+        case GPU_GLOBAL:   return "gpu_global";
+        case GPU_CONSTANT: return "gpu_constant";
+        case GPU_SHARED:   return "gpu_shared";
+        default:           return "gpu_unknown";
     }
 }
-const int TEST_VARIANTS[]  = {GPU_GLOBAL};   // versions checked for correctness
-const int BENCH_VARIANTS[] = {GPU_GLOBAL};   // versions that get timed
+const int TEST_VARIANTS[]  = {GPU_GLOBAL, GPU_CONSTANT, GPU_SHARED};   // checked for correctness
+const int BENCH_VARIANTS[] = {GPU_GLOBAL, GPU_CONSTANT, GPU_SHARED};   // timed
 const Block TEST_BLOCKS[]  = {BASELINE_BLOCK};
 
 const int CANARY_INTS = 64;                  // guard values after the height array
@@ -317,6 +327,50 @@ __global__ void terrainKernelGlobal(int* out, int W, int H, int x0, int z0,
         out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, perm);
 }
 
+// GPU version 2: lookup table in constant memory.
+// c_perm lives in the GPU's constant memory. It is filled from the CPU with
+// cudaMemcpyToSymbol (see uploadPerm), not with a normal cudaMemcpy.
+// The kernel body is the same as version 1; only the table it reads changes.
+// Note: constant memory is fastest when every thread in a warp reads the same
+// address (one read is broadcast to all 32). Neighbouring columns read
+// DIFFERENT perm entries, so the reads may be served one after another.
+__constant__ uint8_t c_perm[512];
+
+__global__ void terrainKernelConstant(int* out, int W, int H, int x0, int z0,
+                                      TerrainParams p) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int z = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < W && z < H)                      // bounds check for partial blocks
+        out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, c_perm);
+}
+
+// GPU version 3: lookup table copied into shared memory, once per block.
+// Step 1: every thread of the block copies a few table entries from global
+//         memory into s_perm (the block shares the work).
+// Step 2: __syncthreads() - every thread waits until the whole table is copied.
+// Step 3: only now the bounds check, then the height (reads come from s_perm).
+// The bounds check MUST come after __syncthreads(): in a partial block at the
+// edge of the world, some threads have no column. If they returned before
+// __syncthreads(), the barrier would wait for threads that never arrive
+// (the program could hang), and their share of the table would never be
+// copied. So every thread helps copy, then threads without a column just
+// skip the height.
+__global__ void terrainKernelShared(int* out, int W, int H, int x0, int z0,
+                                    TerrainParams p, const uint8_t* perm) {
+    __shared__ uint8_t s_perm[512];
+
+    int tid      = threadIdx.y * blockDim.x + threadIdx.x;   // 0 .. threads-1
+    int nThreads = blockDim.x * blockDim.y;                   // 64 to 1024
+    for (int i = tid; i < 512; i += nThreads)                 // works for any block size
+        s_perm[i] = perm[i];
+    __syncthreads();
+
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int z = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < W && z < H)
+        out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, s_perm);
+}
+
 // Tiny kernel used once to check that --fmad=false is really on (see checkFmad).
 __global__ void fmaProbeKernel(float a, float b, float c, float* out) {
     *out = a * b + c;
@@ -359,11 +413,26 @@ void launchTerrain(int variant, dim3 grid, dim3 block, GpuBuffers& buf,
         case GPU_GLOBAL:
             terrainKernelGlobal<<<grid, block>>>(buf.d_out, W, H, x0, z0, p, buf.d_perm);
             break;
-        // Week 13: case GPU_CONSTANT: ...   case GPU_SHARED: ...
+        case GPU_CONSTANT:
+            terrainKernelConstant<<<grid, block>>>(buf.d_out, W, H, x0, z0, p);
+            break;
+        case GPU_SHARED:
+            terrainKernelShared<<<grid, block>>>(buf.d_out, W, H, x0, z0, p, buf.d_perm);
+            break;
         default:
             LOG("Unknown GPU version %d\n", variant); exit(1);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Copies the lookup table to wherever this version reads it from.
+// Global and shared both start from the copy in global memory (d_perm);
+// constant memory is a separate area filled with cudaMemcpyToSymbol.
+void uploadPerm(int variant, GpuBuffers& buf, const uint8_t* perm) {
+    if (variant == GPU_CONSTANT)
+        CUDA_CHECK(cudaMemcpyToSymbol(c_perm, perm, 512));
+    else
+        CUDA_CHECK(cudaMemcpy(buf.d_perm, perm, 512, cudaMemcpyHostToDevice));
 }
 
 struct GpuTiming { float h2dMs, kernelMs, d2hMs, totalMs; };
@@ -381,7 +450,7 @@ GpuTiming gpuGenerate(Gpu& g, int variant, Block b, int W, int H, int x0, int z0
     dim3 grid = gridFor(W, H, b);
 
     CUDA_CHECK(cudaEventRecord(g.ev[0]));
-    CUDA_CHECK(cudaMemcpy(g.buf.d_perm, perm, 512, cudaMemcpyHostToDevice));
+    uploadPerm(variant, g.buf, perm);
     CUDA_CHECK(cudaEventRecord(g.ev[1]));
     launchTerrain(variant, grid, block, g.buf, W, H, x0, z0, p);
     CUDA_CHECK(cudaEventRecord(g.ev[2]));

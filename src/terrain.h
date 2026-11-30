@@ -28,8 +28,8 @@ inline const char* typeName(int t) {
 
 inline TerrainParams makePreset(int type) {
     switch (type) {
-        case PLAINS:    return {64.0f,  8.0f, 0.004f, 2, 0};
-        case HILLY:     return {72.0f, 24.0f, 0.008f, 4, 0};
+        case PLAINS:    return {64.0f, 16.0f, 0.005f, 2, 0};
+        case HILLY:     return {72.0f, 52.0f, 0.010f, 2, 0};
         default:        return {100.0f, 90.0f, 0.004f, 6, 1};
     }
 }
