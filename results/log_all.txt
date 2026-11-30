@@ -1,5 +1,5 @@
 === Environment ===
-Run started        : 2026-11-30 13:40:05 (mode: all)
+Run started        : 2026-11-30 14:47:16 (mode: all)
 CPU                : Intel(R) Core(TM) i5-8400 CPU @ 2.80GHz
 CPU logical cores  : 6
 OpenMP             : on, 6 threads for the all-cores CPU version
@@ -10,7 +10,7 @@ GPU details        : compute capability 7.5, 22 SMs, 6.0 GB
 CUDA toolkit       : 13.5 (compiled with), runtime 13.5, driver supports CUDA 13.5
 Managed prefetch   : not available on this system (concurrent managed access)
 GPU a*b+c merging  : off (--fmad=false is working)
-GPU one-time setup : 410.09 ms (start-up + cudaMalloc, not part of any timing)
+GPU one-time setup : 178.72 ms (start-up + cudaMalloc, not part of any timing)
 CPU a*b+c merging  : off
 Math               : 32-bit float on CPU and GPU, same functions (terrain.h)
 Seeds              : 3762183612631 (main), 42 (second test seed)
@@ -22,8 +22,8 @@ Results folder     : ../../results
 
 === Heightmaps (1024x1024, seed 3762183612631, origin (0,0)) ===
 type       made by        min    max      avg   dmax   limit    davg  clamped
-plains     gpu_global      59     68    63.18      1       2   0.033        0
-hilly      gpu_global      59     84    71.29      1       4   0.217        0
+plains     gpu_global      54     73    63.10      1       2   0.081        0
+hilly      gpu_global      40    102    71.34      2       4   0.517        0
 mountains  gpu_global      93    188   148.29      3       8   0.838        0
 dmax = biggest height step between neighboring columns; limit = our smoothness target.
 Saved stats.csv and <type>_1024x1024.bin / .bmp in ../../results
@@ -34,43 +34,103 @@ two GPU runs must be identical, nothing may be written outside the array,
 and the biggest neighbor step (dmax) must be within the terrain type's limit.
 
        size   block      grid      threads         idle   cases    passed   max diff worst dmax (plains/hilly/mountains)
-      1 x 1   16x16       1x1          256          255      18        18          0 0 / 0 / 0
-      3 x 3   16x16       1x1          256          247      18        18          0 0 / 1 / 2
-    2 x 100   16x16       1x7         1792         1592      18        18          0 1 / 1 / 3
-    100 x 2   16x16       7x1         1792         1592      18        18          0 1 / 1 / 3
-    15 x 17   16x16       1x2          512          257      18        18          0 1 / 1 / 2
-     17 x 5   16x16       2x1          512          427      18        18          0 1 / 1 / 2
-  255 x 257   16x16     16x17        69632         4097      18        18          0 1 / 1 / 3
- 1001 x 777   16x16     63x49       790272        12495      18        18          0 1 / 1 / 3
-4097 x 4097   16x16   257x257     16908544       123135      18        18          0 1 / 1 / 4
+      1 x 1   16x16       1x1          256          255      54        54          0 0 / 0 / 0
+      3 x 3   16x16       1x1          256          247      54        54          0 1 / 1 / 2
+    2 x 100   16x16       1x7         1792         1592      54        54          0 1 / 1 / 3
+    100 x 2   16x16       7x1         1792         1592      54        54          0 1 / 1 / 3
+    15 x 17   16x16       1x2          512          257      54        54          0 1 / 1 / 2
+     17 x 5   16x16       2x1          512          427      54        54          0 1 / 1 / 2
+  255 x 257   16x16     16x17        69632         4097      54        54          0 1 / 2 / 3
+ 1001 x 777   16x16     63x49       790272        12495      54        54          0 1 / 2 / 3
+4097 x 4097   16x16   257x257     16908544       123135      54        54          0 1 / 2 / 4
 
-Passed 162 / 162 cases. Largest CPU-GPU height difference: 0. Columns that differ: 0.
+Passed 486 / 486 cases. Largest CPU-GPU height difference: 0. Columns that differ: 0.
 "idle" = threads that were launched but had no column (stopped by the bounds check).
 Saved correctness.csv (every case) and correctness_summary.csv (one row per size).
 
+=== Correctness tests: GPU statistics vs. CPU computeStats ===
+Each case: lowest, highest, sum, steepest step, sum of steps and clamped count
+must be exactly equal to the CPU. 256 threads per block, 1 thread per column.
+
+       size   blocks      threads     idle   cases    passed
+      1 x 1        1          256      255      36        36
+      3 x 3        1          256      247      36        36
+    2 x 100        1          256       56      36        36
+    100 x 2        1          256       56      36        36
+    15 x 17        1          256        1      36        36
+     17 x 5        1          256      171      36        36
+  255 x 257      256        65536        1      36        36
+ 1001 x 777     3039       777984      207      36        36
+4097 x 4097    65569     16785664      255      36        36
+
+Passed 324 / 324 stats cases (both versions: stats_atomic and stats_reduce).
+Saved correctness_stats.csv.
+
 === Benchmark: world size (RQ1, RQ4) - seed 3762183612631, origin (0,0) ===
 type      oct        size  block version      CPU 1 core     CPU all   copy in     kernel  copy back  GPU total  x 1core    x all  x kernel  copy %
-plains      2     16 x 16  16x16 gpu_global     0.010 ms    0.006 ms  0.026 ms  0.0038 ms   0.024 ms   0.054 ms     0.2x     0.1x      2.7x   93.6%
-plains      2     32 x 32  16x16 gpu_global     0.041 ms    0.016 ms  0.034 ms  0.0039 ms   0.028 ms   0.068 ms     0.6x     0.2x     10.4x   94.0%
-plains      2     48 x 48  16x16 gpu_global     0.091 ms    0.050 ms  0.027 ms  0.0038 ms   0.025 ms   0.055 ms     1.7x     0.9x     23.9x   92.9%
-plains      2     64 x 64  16x16 gpu_global     0.162 ms    0.057 ms  0.026 ms  0.0037 ms   0.028 ms   0.058 ms     2.8x     1.0x     44.1x   94.0%
-plains      2   256 x 256  16x16 gpu_global     2.655 ms    0.467 ms  0.028 ms  0.0071 ms   0.093 ms   0.126 ms    21.0x     3.7x    372.1x   94.9%
-plains      2 1024 x 1024  16x16 gpu_global    42.550 ms   10.488 ms  0.029 ms  0.0656 ms   0.813 ms   0.907 ms    46.9x    11.6x    648.9x   92.8%
-plains      2 4096 x 4096  16x16 gpu_global   718.437 ms  168.143 ms  0.044 ms  0.9745 ms  13.433 ms  14.446 ms    49.7x    11.6x    737.2x   93.3%
-hilly       4     16 x 16  16x16 gpu_global     0.020 ms    0.005 ms  0.027 ms  0.0049 ms   0.023 ms   0.055 ms     0.4x     0.1x      4.2x   90.9%
-hilly       4     32 x 32  16x16 gpu_global     0.077 ms    0.016 ms  0.026 ms  0.0049 ms   0.022 ms   0.054 ms     1.4x     0.3x     15.8x   90.1%
-hilly       4     48 x 48  16x16 gpu_global     0.180 ms    0.045 ms  0.026 ms  0.0049 ms   0.024 ms   0.055 ms     3.3x     0.8x     36.5x   91.2%
-hilly       4     64 x 64  16x16 gpu_global     0.310 ms    0.081 ms  0.026 ms  0.0049 ms   0.027 ms   0.057 ms     5.4x     1.4x     63.0x   91.7%
-hilly       4   256 x 256  16x16 gpu_global     5.032 ms    1.409 ms  0.028 ms  0.0112 ms   0.092 ms   0.131 ms    38.5x    10.8x    447.4x   91.6%
-hilly       4 1024 x 1024  16x16 gpu_global    83.092 ms   23.134 ms  0.030 ms  0.1224 ms   0.850 ms   1.019 ms    81.6x    22.7x    678.8x   88.0%
-hilly       4 4096 x 4096  16x16 gpu_global  1394.317 ms  351.134 ms  0.040 ms  1.8698 ms  13.524 ms  15.460 ms    90.2x    22.7x    745.7x   87.8%
-mountains   6     16 x 16  16x16 gpu_global     0.028 ms    0.011 ms  0.026 ms  0.0057 ms   0.023 ms   0.054 ms     0.5x     0.2x      5.0x   90.1%
-mountains   6     32 x 32  16x16 gpu_global     0.119 ms    0.023 ms  0.026 ms  0.0061 ms   0.025 ms   0.057 ms     2.1x     0.4x     19.4x   89.2%
-mountains   6     48 x 48  16x16 gpu_global     0.271 ms    0.075 ms  0.026 ms  0.0061 ms   0.026 ms   0.058 ms     4.7x     1.3x     44.1x   90.0%
-mountains   6     64 x 64  16x16 gpu_global     0.492 ms    0.131 ms  0.026 ms  0.0061 ms   0.025 ms   0.058 ms     8.5x     2.3x     80.0x   89.3%
-mountains   6   256 x 256  16x16 gpu_global     7.826 ms    2.161 ms  0.028 ms  0.0152 ms   0.110 ms   0.150 ms    52.2x    14.4x    514.9x   89.9%
-mountains   6 1024 x 1024  16x16 gpu_global   129.526 ms   36.738 ms  0.055 ms  0.1832 ms   0.885 ms   1.123 ms   115.4x    32.7x    707.2x   83.6%
-mountains   6 4096 x 4096  16x16 gpu_global  2174.945 ms  549.174 ms  0.042 ms  2.8326 ms  13.465 ms  16.345 ms   133.1x    33.6x    767.8x   82.6%
+plains      2     16 x 16  16x16 gpu_global     0.010 ms    0.005 ms  0.045 ms  0.0039 ms   0.039 ms   0.088 ms     0.1x     0.1x      2.6x   95.9%
+plains      2     16 x 16  16x16 gpu_constant    0.010 ms    0.005 ms  0.026 ms  0.0036 ms   0.025 ms   0.054 ms     0.2x     0.1x      2.8x   93.3%
+plains      2     16 x 16  16x16 gpu_shared     0.010 ms    0.005 ms  0.025 ms  0.0041 ms   0.024 ms   0.053 ms     0.2x     0.1x      2.5x   92.5%
+plains      2     32 x 32  16x16 gpu_global     0.041 ms    0.017 ms  0.027 ms  0.0038 ms   0.025 ms   0.055 ms     0.8x     0.3x     10.8x   93.0%
+plains      2     32 x 32  16x16 gpu_constant    0.041 ms    0.017 ms  0.026 ms  0.0036 ms   0.024 ms   0.054 ms     0.8x     0.3x     11.4x   93.7%
+plains      2     32 x 32  16x16 gpu_shared     0.041 ms    0.017 ms  0.027 ms  0.0041 ms   0.025 ms   0.055 ms     0.8x     0.3x     10.1x   92.8%
+plains      2     48 x 48  16x16 gpu_global     0.091 ms    0.034 ms  0.025 ms  0.0041 ms   0.025 ms   0.054 ms     1.7x     0.6x     22.1x   92.9%
+plains      2     48 x 48  16x16 gpu_constant    0.091 ms    0.034 ms  0.049 ms  0.0037 ms   0.036 ms   0.088 ms     1.0x     0.4x     24.6x   95.8%
+plains      2     48 x 48  16x16 gpu_shared     0.091 ms    0.034 ms  0.025 ms  0.0041 ms   0.025 ms   0.053 ms     1.7x     0.6x     22.1x   93.3%
+plains      2     64 x 64  16x16 gpu_global     0.160 ms    0.030 ms  0.026 ms  0.0041 ms   0.028 ms   0.058 ms     2.7x     0.5x     38.9x   92.8%
+plains      2     64 x 64  16x16 gpu_constant    0.160 ms    0.030 ms  0.025 ms  0.0041 ms   0.023 ms   0.051 ms     3.1x     0.6x     38.9x   92.4%
+plains      2     64 x 64  16x16 gpu_shared     0.160 ms    0.030 ms  0.049 ms  0.0041 ms   0.037 ms   0.090 ms     1.8x     0.3x     38.6x   95.3%
+plains      2   256 x 256  16x16 gpu_global     2.597 ms    0.524 ms  0.026 ms  0.0069 ms   0.090 ms   0.124 ms    20.9x     4.2x    377.4x   94.4%
+plains      2   256 x 256  16x16 gpu_constant    2.597 ms    0.524 ms  0.026 ms  0.0076 ms   0.091 ms   0.124 ms    21.0x     4.2x    343.8x   94.0%
+plains      2   256 x 256  16x16 gpu_shared     2.597 ms    0.524 ms  0.026 ms  0.0082 ms   0.092 ms   0.126 ms    20.6x     4.2x    315.7x   93.5%
+plains      2 1024 x 1024  16x16 gpu_global    42.982 ms   10.850 ms  0.028 ms  0.0658 ms   0.821 ms   0.921 ms    46.7x    11.8x    653.5x   92.9%
+plains      2 1024 x 1024  16x16 gpu_constant   42.982 ms   10.850 ms  0.029 ms  0.0655 ms   0.856 ms   0.950 ms    45.2x    11.4x    655.9x   93.1%
+plains      2 1024 x 1024  16x16 gpu_shared    42.982 ms   10.850 ms  0.055 ms  0.0821 ms   0.879 ms   1.015 ms    42.3x    10.7x    523.8x   91.9%
+plains      2 4096 x 4096  16x16 gpu_global   694.998 ms  181.027 ms  0.056 ms  0.9744 ms  13.558 ms  14.600 ms    47.6x    12.4x    713.2x   93.3%
+plains      2 4096 x 4096  16x16 gpu_constant  694.998 ms  181.027 ms  0.066 ms  0.9728 ms  13.830 ms  14.894 ms    46.7x    12.2x    714.5x   93.5%
+plains      2 4096 x 4096  16x16 gpu_shared   694.998 ms  181.027 ms  0.067 ms  1.2346 ms  13.809 ms  15.148 ms    45.9x    12.0x    563.0x   91.7%
+hilly       2     16 x 16  16x16 gpu_global     0.010 ms    0.003 ms  0.026 ms  0.0037 ms   0.025 ms   0.054 ms     0.2x     0.0x      2.7x   93.6%
+hilly       2     16 x 16  16x16 gpu_constant    0.010 ms    0.003 ms  0.027 ms  0.0039 ms   0.025 ms   0.056 ms     0.2x     0.0x      2.6x   93.1%
+hilly       2     16 x 16  16x16 gpu_shared     0.010 ms    0.003 ms  0.026 ms  0.0040 ms   0.027 ms   0.057 ms     0.2x     0.0x      2.6x   93.0%
+hilly       2     32 x 32  16x16 gpu_global     0.040 ms    0.009 ms  0.026 ms  0.0038 ms   0.028 ms   0.057 ms     0.7x     0.2x     10.6x   93.4%
+hilly       2     32 x 32  16x16 gpu_constant    0.040 ms    0.009 ms  0.025 ms  0.0041 ms   0.025 ms   0.054 ms     0.8x     0.2x      9.9x   92.4%
+hilly       2     32 x 32  16x16 gpu_shared     0.040 ms    0.009 ms  0.026 ms  0.0040 ms   0.024 ms   0.053 ms     0.8x     0.2x     10.0x   92.6%
+hilly       2     48 x 48  16x16 gpu_global     0.095 ms    0.019 ms  0.026 ms  0.0038 ms   0.025 ms   0.054 ms     1.8x     0.4x     25.0x   93.1%
+hilly       2     48 x 48  16x16 gpu_constant    0.095 ms    0.019 ms  0.026 ms  0.0036 ms   0.025 ms   0.054 ms     1.8x     0.4x     26.2x   94.4%
+hilly       2     48 x 48  16x16 gpu_shared     0.095 ms    0.019 ms  0.025 ms  0.0041 ms   0.024 ms   0.054 ms     1.8x     0.4x     23.3x   92.5%
+hilly       2     64 x 64  16x16 gpu_global     0.166 ms    0.031 ms  0.026 ms  0.0041 ms   0.025 ms   0.055 ms     3.0x     0.6x     40.8x   93.0%
+hilly       2     64 x 64  16x16 gpu_constant    0.166 ms    0.031 ms  0.026 ms  0.0040 ms   0.025 ms   0.054 ms     3.1x     0.6x     42.0x   93.0%
+hilly       2     64 x 64  16x16 gpu_shared     0.166 ms    0.031 ms  0.026 ms  0.0041 ms   0.025 ms   0.054 ms     3.1x     0.6x     40.5x   92.4%
+hilly       2   256 x 256  16x16 gpu_global     2.710 ms    0.644 ms  0.026 ms  0.0073 ms   0.090 ms   0.124 ms    21.9x     5.2x    370.6x   94.0%
+hilly       2   256 x 256  16x16 gpu_constant    2.710 ms    0.644 ms  0.027 ms  0.0075 ms   0.090 ms   0.124 ms    21.9x     5.2x    359.5x   93.9%
+hilly       2   256 x 256  16x16 gpu_shared     2.710 ms    0.644 ms  0.027 ms  0.0084 ms   0.093 ms   0.128 ms    21.2x     5.0x    321.3x   93.3%
+hilly       2 1024 x 1024  16x16 gpu_global    44.267 ms   11.281 ms  0.028 ms  0.0669 ms   0.857 ms   0.951 ms    46.5x    11.9x    661.7x   93.0%
+hilly       2 1024 x 1024  16x16 gpu_constant   44.267 ms   11.281 ms  0.028 ms  0.0670 ms   0.830 ms   0.928 ms    47.7x    12.2x    660.5x   92.8%
+hilly       2 1024 x 1024  16x16 gpu_shared    44.267 ms   11.281 ms  0.037 ms  0.0826 ms   0.891 ms   1.019 ms    43.4x    11.1x    536.0x   91.9%
+hilly       2 4096 x 4096  16x16 gpu_global   715.787 ms  178.552 ms  0.040 ms  1.0026 ms  13.622 ms  14.661 ms    48.8x    12.2x    713.9x   93.2%
+hilly       2 4096 x 4096  16x16 gpu_constant  715.787 ms  178.552 ms  0.069 ms  0.9991 ms  13.807 ms  14.879 ms    48.1x    12.0x    716.4x   93.3%
+hilly       2 4096 x 4096  16x16 gpu_shared   715.787 ms  178.552 ms  0.059 ms  1.2541 ms  13.462 ms  14.776 ms    48.4x    12.1x    570.7x   91.5%
+mountains   6     16 x 16  16x16 gpu_global     0.029 ms    0.006 ms  0.025 ms  0.0058 ms   0.023 ms   0.053 ms     0.5x     0.1x      4.9x   89.9%
+mountains   6     16 x 16  16x16 gpu_constant    0.029 ms    0.006 ms  0.026 ms  0.0053 ms   0.023 ms   0.054 ms     0.5x     0.1x      5.4x   90.8%
+mountains   6     16 x 16  16x16 gpu_shared     0.029 ms    0.006 ms  0.025 ms  0.0055 ms   0.023 ms   0.053 ms     0.5x     0.1x      5.3x   90.4%
+mountains   6     32 x 32  16x16 gpu_global     0.121 ms    0.024 ms  0.049 ms  0.0061 ms   0.033 ms   0.088 ms     1.4x     0.3x     19.9x   93.0%
+mountains   6     32 x 32  16x16 gpu_constant    0.121 ms    0.024 ms  0.025 ms  0.0061 ms   0.025 ms   0.057 ms     2.1x     0.4x     19.8x   89.3%
+mountains   6     32 x 32  16x16 gpu_shared     0.121 ms    0.024 ms  0.026 ms  0.0058 ms   0.025 ms   0.057 ms     2.1x     0.4x     20.9x   89.6%
+mountains   6     48 x 48  16x16 gpu_global     0.274 ms    0.050 ms  0.025 ms  0.0061 ms   0.025 ms   0.057 ms     4.8x     0.9x     44.9x   88.9%
+mountains   6     48 x 48  16x16 gpu_constant    0.274 ms    0.050 ms  0.025 ms  0.0059 ms   0.025 ms   0.057 ms     4.8x     0.9x     46.8x   89.4%
+mountains   6     48 x 48  16x16 gpu_shared     0.274 ms    0.050 ms  0.026 ms  0.0060 ms   0.025 ms   0.057 ms     4.8x     0.9x     45.9x   89.9%
+mountains   6     64 x 64  16x16 gpu_global     0.489 ms    0.132 ms  0.024 ms  0.0061 ms   0.024 ms   0.055 ms     8.9x     2.4x     79.6x   88.8%
+mountains   6     64 x 64  16x16 gpu_constant    0.489 ms    0.132 ms  0.026 ms  0.0058 ms   0.025 ms   0.057 ms     8.6x     2.3x     84.0x   89.7%
+mountains   6     64 x 64  16x16 gpu_shared     0.489 ms    0.132 ms  0.026 ms  0.0061 ms   0.025 ms   0.057 ms     8.6x     2.3x     80.7x   89.5%
+mountains   6   256 x 256  16x16 gpu_global     7.934 ms    2.179 ms  0.026 ms  0.0155 ms   0.090 ms   0.131 ms    60.7x    16.7x    511.2x   88.4%
+mountains   6   256 x 256  16x16 gpu_constant    7.934 ms    2.179 ms  0.026 ms  0.0158 ms   0.090 ms   0.131 ms    60.4x    16.6x    501.4x   88.1%
+mountains   6   256 x 256  16x16 gpu_shared     7.934 ms    2.179 ms  0.026 ms  0.0164 ms   0.090 ms   0.132 ms    60.1x    16.5x    484.3x   87.6%
+mountains   6 1024 x 1024  16x16 gpu_global   131.491 ms   38.060 ms  0.057 ms  0.1846 ms   0.907 ms   1.150 ms   114.4x    33.1x    712.3x   83.9%
+mountains   6 1024 x 1024  16x16 gpu_constant  131.491 ms   38.060 ms  0.059 ms  0.1900 ms   0.908 ms   1.160 ms   113.4x    32.8x    692.1x   83.6%
+mountains   6 1024 x 1024  16x16 gpu_shared   131.491 ms   38.060 ms  0.061 ms  0.2008 ms   0.926 ms   1.197 ms   109.8x    31.8x    654.7x   83.2%
+mountains   6 4096 x 4096  16x16 gpu_global  2150.776 ms  568.055 ms  0.066 ms  2.8391 ms  13.978 ms  16.902 ms   127.3x    33.6x    757.6x   83.2%
+mountains   6 4096 x 4096  16x16 gpu_constant 2150.776 ms  568.055 ms  0.058 ms  2.9041 ms  13.758 ms  16.723 ms   128.6x    34.0x    740.6x   82.6%
+mountains   6 4096 x 4096  16x16 gpu_shared  2150.776 ms  568.055 ms  0.066 ms  3.1121 ms  13.831 ms  17.013 ms   126.4x    33.4x    691.1x   81.7%
 Times are medians of 30 runs. "x 1core" and "x all" = CPU time / GPU total time (copies included).
 "x kernel" = CPU 1 core / GPU kernel only. "copy %" = share of GPU total spent copying.
 CPU all-cores threads: 6
@@ -78,11 +138,21 @@ Saved benchmark_sizes.csv (summary) and raw_sizes.csv (every single run).
 
 === Benchmark: octaves (RQ2) - hilly, 1024 x 1024 ===
 type      oct        size  block version      CPU 1 core     CPU all   copy in     kernel  copy back  GPU total  x 1core    x all  x kernel  copy %
-hilly       1 1024 x 1024  16x16 gpu_global    26.130 ms    4.851 ms  0.029 ms  0.0409 ms   0.891 ms   0.981 ms    26.6x     4.9x    639.4x   95.9%
-hilly       2 1024 x 1024  16x16 gpu_global    43.793 ms   10.957 ms  0.029 ms  0.0657 ms   0.895 ms   1.006 ms    43.6x    10.9x    666.3x   93.4%
-hilly       4 1024 x 1024  16x16 gpu_global    83.092 ms   23.134 ms  0.053 ms  0.1225 ms   0.868 ms   1.044 ms    79.6x    22.2x    678.1x   88.3%
-hilly       6 1024 x 1024  16x16 gpu_global   147.001 ms   37.943 ms  0.034 ms  0.1978 ms   0.873 ms   1.126 ms   130.5x    33.7x    743.3x   82.4%
-hilly       8 1024 x 1024  16x16 gpu_global   252.780 ms   51.727 ms  0.029 ms  0.3116 ms   0.816 ms   1.158 ms   218.3x    44.7x    811.1x   73.1%
+hilly       1 1024 x 1024  16x16 gpu_global    26.560 ms    5.351 ms  0.030 ms  0.0412 ms   0.853 ms   0.924 ms    28.8x     5.8x    644.7x   95.5%
+hilly       1 1024 x 1024  16x16 gpu_constant   26.560 ms    5.351 ms  0.054 ms  0.0409 ms   0.886 ms   0.978 ms    27.1x     5.5x    649.7x   95.8%
+hilly       1 1024 x 1024  16x16 gpu_shared    26.560 ms    5.351 ms  0.028 ms  0.0564 ms   0.816 ms   0.900 ms    29.5x     5.9x    471.3x   93.7%
+hilly       2 1024 x 1024  16x16 gpu_global    44.267 ms   11.281 ms  0.030 ms  0.0669 ms   0.853 ms   0.968 ms    45.7x    11.7x    661.6x   93.1%
+hilly       2 1024 x 1024  16x16 gpu_constant   44.267 ms   11.281 ms  0.029 ms  0.0659 ms   0.825 ms   0.928 ms    47.7x    12.2x    671.4x   92.9%
+hilly       2 1024 x 1024  16x16 gpu_shared    44.267 ms   11.281 ms  0.030 ms  0.0820 ms   0.814 ms   0.926 ms    47.8x    12.2x    539.9x   91.1%
+hilly       4 1024 x 1024  16x16 gpu_global    86.621 ms   24.151 ms  0.054 ms  0.1251 ms   0.893 ms   1.071 ms    80.8x    22.5x    692.4x   88.3%
+hilly       4 1024 x 1024  16x16 gpu_constant   86.621 ms   24.151 ms  0.054 ms  0.1264 ms   0.889 ms   1.067 ms    81.2x    22.6x    685.5x   88.2%
+hilly       4 1024 x 1024  16x16 gpu_shared    86.621 ms   24.151 ms  0.041 ms  0.1397 ms   0.871 ms   1.065 ms    81.3x    22.7x    619.9x   86.9%
+hilly       6 1024 x 1024  16x16 gpu_global   155.774 ms   39.067 ms  0.056 ms  0.2078 ms   0.983 ms   1.248 ms   124.8x    31.3x    749.6x   83.3%
+hilly       6 1024 x 1024  16x16 gpu_constant  155.774 ms   39.067 ms  0.054 ms  0.2483 ms   0.989 ms   1.289 ms   120.8x    30.3x    627.3x   80.8%
+hilly       6 1024 x 1024  16x16 gpu_shared   155.774 ms   39.067 ms  0.029 ms  0.2232 ms   0.872 ms   1.136 ms   137.1x    34.4x    697.8x   80.3%
+hilly       8 1024 x 1024  16x16 gpu_global   257.858 ms   53.361 ms  0.055 ms  0.3256 ms   0.918 ms   1.302 ms   198.0x    41.0x    792.0x   75.0%
+hilly       8 1024 x 1024  16x16 gpu_constant  257.858 ms   53.361 ms  0.055 ms  0.7070 ms   0.912 ms   1.674 ms   154.0x    31.9x    364.7x   57.7%
+hilly       8 1024 x 1024  16x16 gpu_shared   257.858 ms   53.361 ms  0.055 ms  0.3403 ms   0.883 ms   1.277 ms   201.9x    41.8x    757.7x   73.3%
 Times are medians of 30 runs. "x 1core" and "x all" = CPU time / GPU total time (copies included).
 "x kernel" = CPU 1 core / GPU kernel only. "copy %" = share of GPU total spent copying.
 CPU all-cores threads: 6
@@ -90,17 +160,53 @@ Saved benchmark_octaves.csv (summary) and raw_octaves.csv (every single run).
 
 === Benchmark: threads per block (RQ3) - hilly ===
 type      oct        size  block version      CPU 1 core     CPU all   copy in     kernel  copy back  GPU total  x 1core    x all  x kernel  copy %
-hilly       4 1024 x 1024    8x8 gpu_global    83.092 ms   23.134 ms  0.030 ms  0.1194 ms   0.888 ms   1.039 ms    79.9x    22.3x    696.1x   88.5%
-hilly       4 1024 x 1024  16x16 gpu_global    83.092 ms   23.134 ms  0.030 ms  0.1227 ms   0.826 ms   0.990 ms    84.0x    23.4x    677.4x   87.6%
-hilly       4 1024 x 1024  32x16 gpu_global    83.092 ms   23.134 ms  0.061 ms  0.1311 ms   0.902 ms   1.092 ms    76.1x    21.2x    633.7x   88.0%
-hilly       4 1024 x 1024  32x32 gpu_global    83.092 ms   23.134 ms  0.055 ms  0.1379 ms   0.924 ms   1.127 ms    73.7x    20.5x    602.7x   87.7%
-hilly       4 4096 x 4096    8x8 gpu_global  1394.317 ms  351.134 ms  0.067 ms  1.8345 ms  15.038 ms  16.943 ms    82.3x    20.7x    760.1x   89.1%
-hilly       4 4096 x 4096  16x16 gpu_global  1394.317 ms  351.134 ms  0.068 ms  1.8921 ms  15.203 ms  17.179 ms    81.2x    20.4x    736.9x   89.0%
-hilly       4 4096 x 4096  32x16 gpu_global  1394.317 ms  351.134 ms  0.066 ms  2.0308 ms  14.536 ms  16.635 ms    83.8x    21.1x    686.6x   87.7%
-hilly       4 4096 x 4096  32x32 gpu_global  1394.317 ms  351.134 ms  0.067 ms  2.1366 ms  14.374 ms  16.656 ms    83.7x    21.1x    652.6x   86.7%
+hilly       2 1024 x 1024    8x8 gpu_global    44.267 ms   11.281 ms  0.028 ms  0.0657 ms   0.850 ms   0.947 ms    46.7x    11.9x    673.8x   93.1%
+hilly       2 1024 x 1024    8x8 gpu_constant   44.267 ms   11.281 ms  0.036 ms  0.0660 ms   0.981 ms   1.094 ms    40.5x    10.3x    670.6x   94.0%
+hilly       2 1024 x 1024    8x8 gpu_shared    44.267 ms   11.281 ms  0.053 ms  0.0873 ms   0.907 ms   1.050 ms    42.2x    10.7x    506.8x   91.7%
+hilly       2 1024 x 1024  16x16 gpu_global    44.267 ms   11.281 ms  0.028 ms  0.0671 ms   0.826 ms   0.921 ms    48.1x    12.2x    659.4x   92.8%
+hilly       2 1024 x 1024  16x16 gpu_constant   44.267 ms   11.281 ms  0.035 ms  0.0664 ms   0.875 ms   0.988 ms    44.8x    11.4x    666.5x   93.3%
+hilly       2 1024 x 1024  16x16 gpu_shared    44.267 ms   11.281 ms  0.028 ms  0.0825 ms   0.830 ms   0.942 ms    47.0x    12.0x    536.4x   91.2%
+hilly       2 1024 x 1024  32x16 gpu_global    44.267 ms   11.281 ms  0.040 ms  0.0713 ms   0.888 ms   0.998 ms    44.4x    11.3x    620.8x   92.9%
+hilly       2 1024 x 1024  32x16 gpu_constant   44.267 ms   11.281 ms  0.052 ms  0.0735 ms   0.891 ms   1.015 ms    43.6x    11.1x    602.2x   92.8%
+hilly       2 1024 x 1024  32x16 gpu_shared    44.267 ms   11.281 ms  0.036 ms  0.0860 ms   0.886 ms   1.023 ms    43.3x    11.0x    514.7x   91.6%
+hilly       2 1024 x 1024  32x32 gpu_global    44.267 ms   11.281 ms  0.052 ms  0.0773 ms   0.896 ms   1.028 ms    43.1x    11.0x    572.3x   92.5%
+hilly       2 1024 x 1024  32x32 gpu_constant   44.267 ms   11.281 ms  0.053 ms  0.0813 ms   0.867 ms   1.008 ms    43.9x    11.2x    544.2x   91.9%
+hilly       2 1024 x 1024  32x32 gpu_shared    44.267 ms   11.281 ms  0.029 ms  0.0874 ms   0.863 ms   0.979 ms    45.2x    11.5x    506.3x   91.0%
+hilly       2 4096 x 4096    8x8 gpu_global   715.787 ms  178.552 ms  0.058 ms  0.9991 ms  13.555 ms  14.621 ms    49.0x    12.2x    716.4x   93.2%
+hilly       2 4096 x 4096    8x8 gpu_constant  715.787 ms  178.552 ms  0.066 ms  0.9924 ms  13.765 ms  14.813 ms    48.3x    12.1x    721.3x   93.3%
+hilly       2 4096 x 4096    8x8 gpu_shared   715.787 ms  178.552 ms  0.066 ms  1.3374 ms  13.772 ms  15.178 ms    47.2x    11.8x    535.2x   91.2%
+hilly       2 4096 x 4096  16x16 gpu_global   715.787 ms  178.552 ms  0.058 ms  1.0132 ms  13.513 ms  14.583 ms    49.1x    12.2x    706.5x   93.1%
+hilly       2 4096 x 4096  16x16 gpu_constant  715.787 ms  178.552 ms  0.065 ms  1.0057 ms  13.710 ms  14.837 ms    48.2x    12.0x    711.8x   93.2%
+hilly       2 4096 x 4096  16x16 gpu_shared   715.787 ms  178.552 ms  0.066 ms  1.2607 ms  13.691 ms  15.018 ms    47.7x    11.9x    567.8x   91.6%
+hilly       2 4096 x 4096  32x16 gpu_global   715.787 ms  178.552 ms  0.066 ms  1.0792 ms  13.755 ms  14.899 ms    48.0x    12.0x    663.2x   92.8%
+hilly       2 4096 x 4096  32x16 gpu_constant  715.787 ms  178.552 ms  0.066 ms  1.1173 ms  13.668 ms  14.841 ms    48.2x    12.0x    640.7x   92.4%
+hilly       2 4096 x 4096  32x16 gpu_shared   715.787 ms  178.552 ms  0.067 ms  1.3097 ms  13.833 ms  15.228 ms    47.0x    11.7x    546.5x   91.4%
+hilly       2 4096 x 4096  32x32 gpu_global   715.787 ms  178.552 ms  0.064 ms  1.1694 ms  13.782 ms  15.013 ms    47.7x    11.9x    612.1x   92.2%
+hilly       2 4096 x 4096  32x32 gpu_constant  715.787 ms  178.552 ms  0.064 ms  1.2360 ms  13.713 ms  15.008 ms    47.7x    11.9x    579.1x   91.8%
+hilly       2 4096 x 4096  32x32 gpu_shared   715.787 ms  178.552 ms  0.058 ms  1.3345 ms  13.621 ms  15.009 ms    47.7x    11.9x    536.4x   91.1%
 Times are medians of 30 runs. "x 1core" and "x all" = CPU time / GPU total time (copies included).
 "x kernel" = CPU 1 core / GPU kernel only. "copy %" = share of GPU total spent copying.
 CPU all-cores threads: 6
 Saved benchmark_blocks.csv (summary) and raw_blocks.csv (every single run).
+
+=== Benchmark: GPU statistics (atomics vs. shared-memory reduction) - hilly ===
+       size method             kernel   GPU total   CPU stats   copy back      x CPU   x copy+CPU
+    16 x 16 stats_atomic    0.0035 ms   0.0526 ms   0.0008 ms   0.0244 ms       0.0x         0.5x
+    16 x 16 stats_reduce    0.0042 ms   0.0533 ms   0.0008 ms   0.0244 ms       0.0x         0.5x
+    32 x 32 stats_atomic    0.0042 ms   0.0874 ms   0.0032 ms   0.0352 ms       0.0x         0.4x
+    32 x 32 stats_reduce    0.0041 ms   0.0874 ms   0.0032 ms   0.0352 ms       0.0x         0.4x
+    48 x 48 stats_atomic    0.0058 ms   0.0526 ms   0.0074 ms   0.0246 ms       0.1x         0.6x
+    48 x 48 stats_reduce    0.0042 ms   0.0544 ms   0.0074 ms   0.0246 ms       0.1x         0.6x
+    64 x 64 stats_atomic    0.0077 ms   0.0569 ms   0.0130 ms   0.0249 ms       0.2x         0.7x
+    64 x 64 stats_reduce    0.0042 ms   0.0540 ms   0.0130 ms   0.0249 ms       0.2x         0.7x
+  256 x 256 stats_atomic    0.0786 ms   0.1244 ms   0.2038 ms   0.0896 ms       1.6x         2.4x
+  256 x 256 stats_reduce    0.0101 ms   0.0568 ms   0.2038 ms   0.0896 ms       3.6x         5.2x
+1024 x 1024 stats_atomic    1.2142 ms   1.3355 ms   3.1660 ms   0.8570 ms       2.4x         3.0x
+1024 x 1024 stats_reduce    0.1082 ms   0.1550 ms   3.1660 ms   0.8570 ms      20.4x        26.0x
+4096 x 4096 stats_atomic   19.1570 ms  19.3008 ms  50.9518 ms  13.8984 ms       2.6x         3.4x
+4096 x 4096 stats_reduce    1.5890 ms   1.7289 ms  50.9518 ms  13.8984 ms      29.5x        37.5x
+Medians of 30 runs. "x CPU" = CPU computeStats / GPU stats total.
+"x copy+CPU" = (copy all heights back + CPU computeStats) / GPU stats total.
+Saved benchmark_stats.csv.
 
 Done. Next: run  py viewer\plots.py  to make the graphs, then commit the results folder.

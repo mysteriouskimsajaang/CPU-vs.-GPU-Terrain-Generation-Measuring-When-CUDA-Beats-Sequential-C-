@@ -9,7 +9,9 @@ Writes into results/plots/:
     speedup_vs_size.png     RQ1  how many times faster the GPU is (copies included)
     gpu_time_breakdown.png  RQ4  share of GPU time spent copying vs. computing
     octaves.png             RQ2  time and speedup for 1 to 8 octaves
-    blocks.png              RQ3  kernel time for each threads-per-block setting
+    blocks.png              RQ3  kernel time for each threads-per-block setting and memory type
+    memory.png              RQ3  global vs. constant vs. shared memory for the lookup table
+    stats.png               GPU statistics: atomics vs. shared-memory reduction vs. the CPU
     heightmaps.png          the three terrain types side by side
     <type>_1024x1024.png    one small picture per terrain type
 and results/summary.md: the same numbers as ready-to-paste Markdown tables.
@@ -39,6 +41,14 @@ SERIES = [  # (label, color, marker)
     ("GPU total (with copies)", AQUA, "^"),
     ("GPU kernel only", YELLOW, "D"),
 ]
+# The size/octave/speedup graphs show the baseline GPU version (global memory);
+# memory.png and blocks.png compare all three memory types.
+MEMORY = [  # (version in the CSV, label, color, marker) - fixed order and colors
+    ("gpu_global", "global memory", BLUE, "o"),
+    ("gpu_constant", "constant memory", ORANGE, "s"),
+    ("gpu_shared", "shared memory", AQUA, "^"),
+]
+MEM_LABEL = {v: lab for v, lab, _, _ in MEMORY}
 TYPE_COLOR = {"plains": BLUE, "hilly": ORANGE, "mountains": AQUA}
 TYPE_MARK = {"plains": "o", "hilly": "s", "mountains": "^"}
 TYPES = ["plains", "hilly", "mountains"]
@@ -87,11 +97,14 @@ def ms(v):
 
 
 def by_version(rows, **match):
-    """Rows that match the filters, split into cpu_1core / cpu_all_cores / GPU."""
-    out = {"cpu_1core": [], "cpu_all_cores": [], "gpu": []}
+    """Rows that match the filters, split by version (cpu_1core, cpu_all_cores,
+    gpu_global, gpu_constant, gpu_shared). "gpu" = the baseline, gpu_global."""
+    out = {"cpu_1core": [], "cpu_all_cores": []}
+    out.update({v: [] for v, _, _, _ in MEMORY})
     for r in rows:
         if all(str(r[k]) == str(v) for k, v in match.items()):
-            out["gpu" if r["version"].startswith("gpu") else r["version"]].append(r)
+            out.setdefault(r["version"], []).append(r)
+    out["gpu"] = out["gpu_global"]
     return out
 
 
@@ -196,7 +209,8 @@ if sizes:
     save(fig, "gpu_time_breakdown.png")
 
     # --- summary tables ---
-    summary += ["## RQ1: world size (time in ms, speedup = CPU time / GPU total time)", ""]
+    summary += ["## RQ1: world size (time in ms, speedup = CPU time / GPU total time)", "",
+                "GPU = the global-memory version (the baseline). The memory types are compared under RQ3.", ""]
     for t in present:
         v = by_version(sizes, type=t)
         cpu1 = {r["width"]: r for r in v["cpu_1core"]}
@@ -278,35 +292,171 @@ if octs:
 # ---------------------------------------------------------------------------
 blocks = load("benchmark_blocks.csv")
 if blocks:
-    g = by_version(blocks)["gpu"]
-    worlds = sorted({int(num(r, "width")) for r in g})
-    fig, axes = plt.subplots(1, len(worlds), figsize=(4.8 * len(worlds), 4))
+    v = by_version(blocks)
+    worlds = sorted({int(num(r, "width")) for r in v["gpu_global"]})
+    fig, axes = plt.subplots(1, len(worlds), figsize=(5.4 * len(worlds), 4.2))
     axes = np.atleast_1d(axes)
+    width = 0.26
     for ax, w in zip(axes, worlds):
-        rows = [r for r in g if int(num(r, "width")) == w]
-        labels = [f"{r['block_x']}x{r['block_y']}\n({r['threads_per_block']})" for r in rows]
-        vals = [num(r, "kernel_median_ms") for r in rows]
-        bars = ax.bar(np.arange(len(rows)), vals, color=BLUE, width=0.55)
-        for bar, val in zip(bars, vals):
-            ax.text(bar.get_x() + bar.get_width() / 2, val, ms(val), ha="center", va="bottom",
-                    fontsize=9, color=INK)
-        ax.set_xticks(np.arange(len(rows)))
+        top = 0
+        for k, (ver, label, color, _) in enumerate(MEMORY):
+            rows = [r for r in v[ver] if int(num(r, "width")) == w]
+            if not rows:
+                continue
+            x = np.arange(len(rows)) + (k - 1) * width
+            vals = [num(r, "kernel_median_ms") for r in rows]
+            top = max(top, max(vals))
+            ax.bar(x, vals, width=width, color=color, label=label, edgecolor=SURFACE, linewidth=2)
+            labels = [f"{r['block_x']}x{r['block_y']}\n({r['threads_per_block']})" for r in rows]
+        ax.set_xticks(np.arange(len(labels)))
         ax.set_xticklabels(labels)
         ax.grid(axis="x", visible=False)
-        ax.set_ylim(0, max(vals) * 1.15)
+        ax.set_ylim(0, top * 1.15)
         ax.set_title(f"{w} x {w} world")
         ax.set_xlabel("block size (threads per block)")
     axes[0].set_ylabel("GPU kernel time (ms)")
-    fig.suptitle("GPU kernel time by threads per block (hilly, lower is faster)", fontweight="bold", y=1.02)
+    handles, labs = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labs, fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.07), ncol=3)
+    fig.suptitle("GPU kernel time by threads per block and lookup-table memory (hilly, lower is faster)",
+                 fontweight="bold", y=1.02)
     save(fig, "blocks.png")
 
-    summary += ["## RQ3 (first half): threads per block (hilly, GPU, ms)", "",
-                "| World | Block | Threads per block | Kernel | Total | vs 1 core (total) |",
-                "|---|---|---:|---:|---:|---:|"]
-    for r in g:
+    summary += ["## RQ3 (first half): threads per block (hilly, GPU kernel time, ms)", "",
+                "| World | Block | Threads per block | Global | Constant | Shared | Global total | vs 1 core (global, total) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|"]
+    def key(r):
+        return (r["width"], r["block_x"], r["block_y"])
+    con = {key(r): r for r in v["gpu_constant"]}
+    sha = {key(r): r for r in v["gpu_shared"]}
+    for r in v["gpu_global"]:
+        c, sh = con.get(key(r)), sha.get(key(r))
         summary.append(f"| {r['width']} x {r['height']} | {r['block_x']} x {r['block_y']} | "
                        f"{r['threads_per_block']} | {ms(num(r, 'kernel_median_ms'))} | "
+                       f"{ms(num(c, 'kernel_median_ms')) if c else '-'} | "
+                       f"{ms(num(sh, 'kernel_median_ms')) if sh else '-'} | "
                        f"{ms(num(r, 'median_ms'))} | {num(r, 'speedup_vs_1core_total'):.1f}x |")
+    summary.append("")
+
+# ---------------------------------------------------------------------------
+# RQ3 (second half): where the lookup table lives - global / constant / shared
+# Left: kernel time at the largest world for each terrain type.
+# Right: kernel time as octaves grow (hilly). Kernel time only, because the
+# copies are the same for all three versions.
+# ---------------------------------------------------------------------------
+if sizes and octs:
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11.5, 4.4))
+    big = max(int(num(r, "width")) for r in sizes)
+    width = 0.26
+    for k, (ver, label, color, _) in enumerate(MEMORY):
+        vals = []
+        for t in TYPES:
+            rows = [r for r in by_version(sizes, type=t)[ver] if int(num(r, "width")) == big]
+            vals.append(num(rows[0], "kernel_median_ms") if rows else float("nan"))
+        x = np.arange(len(TYPES)) + (k - 1) * width
+        bars = a.bar(x, vals, width=width, color=color, label=label, edgecolor=SURFACE, linewidth=2)
+        for bar, val in zip(bars, vals):
+            a.text(bar.get_x() + bar.get_width() / 2, val, f"{val:.2f}", ha="center", va="bottom",
+                   fontsize=8, color=INK)
+    octs_in_type = {t: by_version(sizes, type=t)["gpu_global"][0]["octaves"] for t in TYPES
+                    if by_version(sizes, type=t)["gpu_global"]}
+    a.set_xticks(np.arange(len(TYPES)))
+    a.set_xticklabels([f"{t}\n({octs_in_type.get(t, '?')} octaves)" for t in TYPES])
+    a.grid(axis="x", visible=False)
+    a.set_ylabel("GPU kernel time (ms)")
+    a.set_title(f"{big} x {big} world, each terrain type")
+    a.legend(fontsize=9, loc="upper left")
+    vo = by_version(octs)
+    for ver, label, color, marker in MEMORY:
+        rows = vo[ver]
+        if rows:
+            b.plot([num(r, "octaves") for r in rows], [num(r, "kernel_median_ms") for r in rows],
+                   color=color, marker=marker, label=label, markeredgecolor=SURFACE)
+    b.set_xticks([num(r, "octaves") for r in vo["gpu_global"]])
+    b.set_xlabel("octaves (noise layers per column)")
+    b.set_ylabel("GPU kernel time (ms)")
+    b.set_ylim(bottom=0)
+    b.set_title(f"hilly, {octs[0]['width']} x {octs[0]['height']}, more octaves")
+    b.legend(fontsize=9, loc="upper left")
+    fig.suptitle("Where the lookup table lives: GPU kernel time by memory type (lower is faster)",
+                 fontweight="bold", y=1.02)
+    save(fig, "memory.png")
+
+    summary += ["## RQ3 (second half): lookup-table memory type (GPU kernel time, ms, 16 x 16 blocks)", "",
+                "Ratio = kernel time / global-memory kernel time (above 1.00 = slower than global).", "",
+                "| Terrain | Octaves | World | Global | Constant | Shared | Constant ratio | Shared ratio |",
+                "|---|---:|---|---:|---:|---:|---:|---:|"]
+    def mem_rows(rows_by_ver, label_of):
+        out = []
+        con = {label_of(r): r for r in rows_by_ver["gpu_constant"]}
+        sha = {label_of(r): r for r in rows_by_ver["gpu_shared"]}
+        for r in rows_by_ver["gpu_global"]:
+            c, sh = con.get(label_of(r)), sha.get(label_of(r))
+            g0 = num(r, "kernel_median_ms")
+            gc = num(c, "kernel_median_ms") if c else float("nan")
+            gs = num(sh, "kernel_median_ms") if sh else float("nan")
+            out.append(f"| {r['type']} | {r['octaves']} | {r['width']} x {r['height']} | {ms(g0)} | "
+                       f"{ms(gc)} | {ms(gs)} | {gc / g0:.2f} | {gs / g0:.2f} |")
+        return out
+    for t in TYPES:
+        summary += mem_rows(by_version(sizes, type=t), lambda r: r["width"])
+    summary += ["", f"Octave sweep (hilly, {octs[0]['width']} x {octs[0]['height']}):", "",
+                "| Terrain | Octaves | World | Global | Constant | Shared | Constant ratio | Shared ratio |",
+                "|---|---:|---|---:|---:|---:|---:|---:|"]
+    summary += mem_rows(vo, lambda r: r["octaves"])
+    summary.append("")
+
+# ---------------------------------------------------------------------------
+# GPU statistics: atomics vs. shared-memory reduction (hilly)
+# Left: stats kernel time. Right: getting the stats on the CPU side -
+# GPU stats (reset + kernel + copy 40 bytes back) vs. copying all heights
+# back and running computeStats on one CPU core.
+# ---------------------------------------------------------------------------
+bstats = load("benchmark_stats.csv")
+if bstats:
+    atom = [r for r in bstats if r["method"] == "stats_atomic"]
+    red = [r for r in bstats if r["method"] == "stats_reduce"]
+    xs = [num(r, "width") for r in red]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11.5, 4.4), sharey=True)
+    for rows, label, color, marker in [(atom, "GPU atomics only", ORANGE, "s"),
+                                       (red, "GPU shared-memory reduction", BLUE, "o")]:
+        a.plot([num(r, "width") for r in rows], [num(r, "kernel_median_ms") for r in rows],
+               color=color, marker=marker, label=label, markeredgecolor=SURFACE)
+    a.set_title("Stats kernel only")
+    for rows, label, color, marker in [
+            (atom, "GPU atomics (total)", ORANGE, "s"),
+            (red, "GPU reduction (total)", BLUE, "o")]:
+        b.plot([num(r, "width") for r in rows], [num(r, "total_median_ms") for r in rows],
+               color=color, marker=marker, label=label, markeredgecolor=SURFACE)
+    b.plot(xs, [num(r, "heights_d2h_median_ms") + num(r, "cpu_stats_median_ms") for r in red],
+           color=YELLOW, marker="D", label="copy heights back + CPU 1 core", markeredgecolor=SURFACE)
+    b.set_title("Getting the stats to the CPU (copies included)")
+    for ax in (a, b):
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.set_xticks(xs)
+        ax.set_xticklabels([f"{int(w)}" for w in xs], rotation=45)
+        ax.minorticks_off()
+        ax.set_xlabel("world side length (columns, W = H)")
+        ax.legend(fontsize=9, loc="upper left")
+    a.set_ylabel("time (ms, log scale)")
+    fig.suptitle("Height and smoothness statistics on the GPU (hilly, lower is faster)",
+                 fontweight="bold", y=1.02)
+    save(fig, "stats.png")
+
+    summary += ["## GPU statistics: atomics vs. shared-memory reduction (hilly, ms)", "",
+                "Lowest, highest and total height, clamped columns, steepest step and sum of steps. "
+                "GPU total = reset the result + kernel + copy the result (40 bytes) back. "
+                "CPU path = copy all heights back + computeStats on 1 core.", "",
+                "| World | Atomics kernel | Reduction kernel | Reduction faster by | Atomics total | Reduction total | Copy back + CPU | Reduction vs copy + CPU |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    am = {r["width"]: r for r in atom}
+    for r in red:
+        a_ = am.get(r["width"])
+        ak, rk = num(a_, "kernel_median_ms"), num(r, "kernel_median_ms")
+        cpu_path = num(r, "heights_d2h_median_ms") + num(r, "cpu_stats_median_ms")
+        summary.append(f"| {r['width']} x {r['height']} | {ms(ak)} | {ms(rk)} | {ak / rk:.1f}x | "
+                       f"{ms(num(a_, 'total_median_ms'))} | {ms(num(r, 'total_median_ms'))} | "
+                       f"{ms(cpu_path)} | {num(r, 'speedup_vs_copy_plus_cpu'):.1f}x |")
     summary.append("")
 
 # ---------------------------------------------------------------------------
@@ -326,6 +476,36 @@ if corr:
         summary.append(f"| {r['width']} x {r['height']} | {r['grid_x']} x {r['grid_y']} | "
                        f"{int(r['threads_launched']):,} | {int(r['idle_threads']):,} | {r['cases']} | "
                        f"{r['passed']} | {r['worst_max_diff']} | {r['total_mismatches']} |")
+    summary.append("")
+    detail = load("correctness.csv")
+    if detail:
+        summary += ["Per GPU version:", "", "| GPU version | Cases | Passed | Largest height difference |",
+                    "|---|---:|---:|---:|"]
+        for ver, label, _, _ in MEMORY:
+            rows = [r for r in detail if r["version"] == ver]
+            if rows:
+                summary.append(f"| {ver} ({label}) | {len(rows)} | {sum(r['pass'] == '1' for r in rows)} | "
+                               f"{max(int(r['max_diff']) for r in rows)} |")
+        summary.append("")
+
+cst = load("correctness_stats.csv")
+if cst:
+    summary += ["## Correctness: GPU statistics vs. CPU computeStats", "",
+                f"**{sum(r['pass'] == '1' for r in cst)} of {len(cst)} cases passed.** Lowest, highest, "
+                "sum, steepest step, sum of steps and clamped count must be exactly equal to the CPU.", "",
+                "| World | Blocks (256 threads) | Idle threads | Atomics passed | Reduction passed |",
+                "|---|---:|---:|---:|---:|"]
+    seen = []
+    for r in cst:
+        if (r["width"], r["height"]) not in seen:
+            seen.append((r["width"], r["height"]))
+    for w, h in seen:
+        rows = [r for r in cst if r["width"] == w and r["height"] == h]
+        at = [r for r in rows if r["method"] == "stats_atomic"]
+        rd = [r for r in rows if r["method"] == "stats_reduce"]
+        summary.append(f"| {w} x {h} | {int(rows[0]['blocks']):,} | {int(rows[0]['idle_threads']):,} | "
+                       f"{sum(r['pass'] == '1' for r in at)} / {len(at)} | "
+                       f"{sum(r['pass'] == '1' for r in rd)} / {len(rd)} |")
     summary.append("")
 
 stats = load("stats.csv")

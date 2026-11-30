@@ -1,5 +1,5 @@
 === Environment ===
-Run started        : 2026-11-30 13:40:05 (mode: all)
+Run started        : 2026-11-30 14:47:16 (mode: all)
 CPU                : Intel(R) Core(TM) i5-8400 CPU @ 2.80GHz
 CPU logical cores  : 6
 OpenMP             : on, 6 threads for the all-cores CPU version
@@ -10,7 +10,7 @@ GPU details        : compute capability 7.5, 22 SMs, 6.0 GB
 CUDA toolkit       : 13.5 (compiled with), runtime 13.5, driver supports CUDA 13.5
 Managed prefetch   : not available on this system (concurrent managed access)
 GPU a*b+c merging  : off (--fmad=false is working)
-GPU one-time setup : 410.09 ms (start-up + cudaMalloc, not part of any timing)
+GPU one-time setup : 178.72 ms (start-up + cudaMalloc, not part of any timing)
 CPU a*b+c merging  : off
 Math               : 32-bit float on CPU and GPU, same functions (terrain.h)
 Seeds              : 3762183612631 (main), 42 (second test seed)
