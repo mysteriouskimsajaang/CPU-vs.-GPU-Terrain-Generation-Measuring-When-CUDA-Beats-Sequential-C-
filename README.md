@@ -16,7 +16,7 @@ How to build and run the program: [`SETUP.md`](SETUP.md)
 
 # Final report (Milestone #3, Week 13)
 
-**Demo video:** *(link to be added)*
+**Demo video:** https://drive.google.com/file/d/14hwbT1qMfuUKut420MwZWbQxLd2cavmk/view?usp=sharing
 
 ## 1. Introduction
 
