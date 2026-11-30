@@ -6,9 +6,9 @@
 
 This README has three parts, newest first:
 
-- [Final report (Milestone #3)](#final-report-milestone-3-week-13)
-- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10)
-- [Original proposal (Revised Milestone #1)](#original-proposal-revised-milestone-1)
+- [Final report (Milestone #3)](#final-report-milestone-3-week-13): the finished project and all final results
+- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10): what was built and measured at the mid-milestone
+- [Original proposal (Revised Milestone #1)](#original-proposal-revised-milestone-1): our approved plan
 
 How to build and run the program: [`SETUP.md`](SETUP.md)
 
@@ -184,6 +184,39 @@ if (t == 0)                            // 3: one atomic per block
 Partial blocks matter here too. In the reduction kernel, threads without a column cannot just stop early like in part C, because every thread has to reach every __syncthreads(), or the block could hang. So they stay and put in a neutral value that cannot change the answer: 0 for the sums, a very high number for the minimum and a very low number for the maximum. The atomics kernel has no __syncthreads(), so there, threads outside the world can simply stop.
 
 The sums use 64-bit numbers, because the total height of a 4097 x 4097 map (16.8 million columns) can go past the 32-bit limit of about 2.1 billion. Also, since all of these values are whole numbers, the order in which the threads add them does not change the result, so the GPU's statistics must be exactly equal to the CPU's. We compare the speed of both versions in the Results section.
+
+### F. From seed to height: how a map is made
+
+Every map starts from one number, the seed. The same seed always gives the same world, just like in Minecraft. To show how it works, we follow our main seed, 3762183612631, all the way to the height of one column: (x = 123, z = 45) on the hilly map. Every number below comes from our actual program.
+
+**Step 1: Seed → lookup table.** The seed starts a pseudo-random number generator (std::mt19937_64). It gives a long list of random-looking numbers, but the list is always the same for the same seed. We start with the numbers 0 to 255 in order and shuffle them with a Fisher-Yates shuffle: going from the end of the list (i = 255) down to i = 1, we take the next random number, divide it by i + 1, and the remainder j tells us which number swaps places with the one at position i. These are the first three swaps for our seed:
+
+| Step | Random number from mt19937_64 | Remainder after dividing by i + 1 (= j) | Swap |
+|---|---|---|---|
+| i = 255 | 16472071124929696426 | 170 | positions 255 ↔ 170 |
+| i = 254 | 12266438717525094793 | 43 | positions 254 ↔ 43 |
+| i = 253 | 2185540709151824273 | 251 | positions 253 ↔ 251 |
+
+…and so on, 255 swaps in total. The finished table starts with 220, 137, 182, 51, 230, 66, 79, 63, 59, 33, and so on. We store it twice in a row (512 entries), so a lookup like perm[255 + 1] never goes past the end of the table. This is done only once, on the CPU, and the same table is copied to the GPU.
+
+**Step 2: Lookup table → noise (Perlin noise).** Imagine a grid laid over the world, with grid lines every 1 / frequency columns, which is every 100 columns for hilly's first octave. Our column is at x = 123 × 0.010 = 1.23 and z = 45 × 0.010 = 0.45 in grid units, so it is inside grid square (1, 0), 0.23 of the way across and 0.45 of the way down.
+
+Each of the square's 4 corners gets a random-looking direction from the table. For the corner (1, 0), the lookup is perm[perm[1] + 0] = perm[137] = 211, and the last 3 bits of 211 (211 & 7 = 3) pick one of 8 directions. The other three corners give 30, 50 and 8. Each corner then pushes the value up or down depending on where our column is compared to that corner's direction, which gives −0.45, −1.22, −0.55 and −0.77.
+
+These four values are blended together with the fade curve, which makes the noise smooth instead of jagged: 0.23 across becomes 0.084, and 0.45 down becomes 0.407. Blending across gives −0.514 along the top edge and −0.568 along the bottom edge, and blending those two down gives the first octave's value: −0.536. Because neighbouring columns are in the same grid square with almost the same position, they get almost the same value, so there are no sudden jumps.
+
+**Step 3: Noise → octaves.** Hilly uses 2 octaves. The second octave doubles the frequency (0.020, so the grid squares are only 50 columns wide) and halves the weight (0.5). Every octave is also shifted by a fixed amount (17.37 and 31.91 grid units per octave), so the layers do not line up on the same grid corners:
+
+| Octave | Frequency | Weight | Position in grid units (x, z) | Grid square | Noise value |
+|---|---|---|---|---|---|
+| 1 | 0.010 | 1 | (1.23, 0.45) | (1, 0) | −0.536 |
+| 2 | 0.020 | 0.5 | (19.83, 32.81) | (19, 32) | −0.097 |
+
+Adding them up gives −0.536 + 0.5 × (−0.097) = −0.585, and dividing by the total weight (1 + 0.5 = 1.5) gives −0.390, so the result always stays between −1 and 1. For mountains, each octave's value is first flipped with 1 − 2 × |value| before it is added, which turns the round bumps into sharp ridges.
+
+**Step 4: Octaves → height.** Finally, height = floor(Base + Amplitude × noise) = floor(72 + 52 × (−0.390)) = floor(51.73) = 51, using hilly's settings from part B. The height is also kept between Y−64 and Y319, but 51 is well inside. So column (123, 45) is at Y51, about 20 blocks below hilly's average height, in a dip between two hills. This is exactly the height saved in our final hilly map (results/hilly_1024x1024.bin), and the CPU and all three GPU versions compute the same 51.
+
+Steps 2 to 4 only need the column's own (x, z) position, the table and the terrain settings, and never another column's height. That is why every column can be computed on its own, by its own GPU thread.
 
 ## 4. Testing Methodology
 
@@ -541,12 +574,11 @@ We used the following AI tools in this project:
 
 | Tool | What we used it for |
 |---|---|
-| Claude (Anthropic) | Reviewing the repo against the project requirements; verifying our C++ and CUDA syntax while refactoring the test harness, timing loop and CSV output code in src/main.cu; writing viewer/plots.py and SETUP.md; drafting the mid-project update from our raw result files; creating graphs and diagrams to help us understand the results; helping us when we ran into compilation errors; answering our questions about mismatched columns between the CPU and GPU results; helping us turn the terrain output into 3D-printable models; drafting parts of the final report and checking it against our results; and fact-checking concepts. |
+| Claude (Anthropic) | Reviewing the repo against the project requirements; verifying our C++ and CUDA syntax while refactoring the test harness, timing loop and CSV output code in src/main.cu; writing viewer/plots.py and SETUP.md; drafting the mid-project update from our raw result files; creating graphs and diagrams to help us understand the results; helping us when we ran into compilation errors; answering our questions about mismatched columns between the CPU and GPU results; helping us turn the terrain output into 3D-printable models; drafting parts of the final report and checking it against our results; and fact-checking concepts. Claude assisted us on debugging the kernels such as constant-memory, shared-memory and GPU statistics kernels (atomics and reductions) when we were getting weird results and wanted explanations on why we are getting those values |
 | Gemini (Google) | Double-checking CUDA API and OpenMP #pragma syntax whenever we ran into compiler errors or unexpected behavior; helping us understand why CPU and GPU floating-point outputs slightly differed during early prototyping (which led us to specify --fmad=false in our proposal), and why PCIe memory transfers dominated our GTX 1660 SUPER runtime; generating initial 3D plotting boilerplate for viewer/viewer.py; refining and proofreading our Milestone #1 proposal and this update.|
 
 The terrain math in `src/terrain.h` and the height kernel's design (one thread per column with a bounds check) were not changed by the Claude-assisted work above. All builds and measurements were run by the group on the test PC in section 2.
 
----
 
 ## 11. References
 
