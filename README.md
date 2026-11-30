@@ -4,10 +4,561 @@
 
 **Group members:** Matthew Fabregas, Kane Ibanez, Bowen Li, Jat Teoxon
 
-- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10): what is built and measured so far
+This README has three parts, newest first:
+
+- [Final report (Milestone #3)](#final-report-milestone-3-week-13): the finished project and all final results
+- [Mid-project update (Milestone #2)](#mid-project-update-milestone-2-week-10): what was built and measured at the mid-milestone
+- [Original proposal (Revised Milestone #1)](#original-proposal-revised-milestone-1): our approved plan
+
+How to build and run the program: [`SETUP.md`](SETUP.md)
+
+---
+
+# Final report (Milestone #3, Week 13)
+
+**Demo video:** *(link to be added)*
+
+## 1. Introduction
+
+The main idea of our project is to compare terrain generation on the CPU vs. the GPU. Imagine an x-y-z space: x and z are the coordinates you see when looking top-down, while y is the height. Our code finds the y value (the ground height) of every (x, z) column, following a set of rules for each terrain type: plains, hilly and mountains.
+
+Our main inspiration is Minecraft, including its seed system: the same seed always generates the same world. We also noticed that Minecraft generates its terrain on the CPU, and uses the GPU mostly for drawing the world on screen. Our assumption was that the CPU is the better choice for this kind of computation. However, a GPU has over a thousand cores (our GTX 1660 SUPER has 1408), so we wanted to find out whether it can generate terrain too, and when it beats the CPU.
+
+Terrain generation should suit a GPU well, because each column's height depends only on the seed and its own (x, z) position. No column needs another column's result, so every column can be computed at the same time, with one GPU thread per column. We compare five versions that produce exactly the same terrain: a sequential C++ version on 1 CPU core, the same code on all 6 CPU cores, and three CUDA versions that keep the noise lookup table in different GPU memory types. We measure how their speed changes with world size, terrain detail and GPU settings, and how much of the GPU's time is spent just copying data.
+
+## 2. Research Questions
+
+We have four research questions so that we have evidence for the comparison between the CPU and the GPU. Under each, we added a short summary of our findings; more detailed explanations can be found in the Methodology and Results sections.
+
+### A. RQ1: At what world size does the GPU start to win?
+
+- The GPU beats 1 CPU core from 32 x 32 (mountains) and 48 x 48 (plains, hilly).
+- The GPU beats 6 CPU cores from 64 x 64 (mountains) and 256 x 256 (plains, hilly).
+- At 4096 x 4096, it is up to 127x faster than 1 core (mountains).
+
+### B. RQ2: How does the speedup change with more octaves (more work per column) and with the terrain type?
+
+- More octaves give the GPU a bigger advantage: 28.8x at 1 octave and 198.0x at 8 octaves, against 1 CPU core (hilly, 1024 x 1024, copies included).
+- Mountains (6 octaves and ridged noise) get the biggest speedups of the three terrain types
+
+### C. RQ3: Does the number of threads per block matter, and does it matter where the lookup table is kept (global, constant or shared memory)?
+
+- 64 to 256 threads per block is fastest; 1024 threads per block is about 17% slower.
+- Global memory is the best location for our lookup table.
+- Constant memory is equal to global at low octaves, but 2.17× slower at 8 octaves.
+- Shared memory is about 25% slower (plains and hilly, 4096 × 4096).
+
+### D. RQ4: How much of the GPU's time is spent just copying data?
+
+- Copying is 83% to 96% of the GPU's total time. For example, computing the heights of a 4096 × 4096 world takes 1.00ms, but copying them back to the CPU takes 13.62ms.
+
+## 3. Design Methodology
+
+This section explains the design decisions we made and the parameters we chose. In short, the program takes a seed, a world size, an origin and a terrain type as input. It turns the seed into a lookup table, computes each column's height with Perlin noise and octaves, and outputs the height map, its statistics and the timings.
+
+### A. Why terrain generation suits a GPU
+
+Terrain generation is a good fit for a GPU for four reasons:
+
+- Independent work: no column needs another column's height, so no thread ever waits for another, and every column can get its own GPU thread.
+- The same instructions for every column: every thread runs the same code, which suits the GPU's warps of 32 threads that execute one instruction together.
+- A lot of math per byte: each column does dozens of arithmetic steps and lookup-table reads, but writes only 4 bytes (one integer height).
+- Tiny input: the GPU only needs the 512-byte lookup table and a few numbers (world size, origin and terrain settings).
+
+The one weak point is the output. Every column's 4-byte height has to be copied back to the CPU over PCIe, which is 64 MB for a 4096 × 4096 world. RQ4 measures how much this costs.
+
+### B. Terrain types
+
+The base heights are based on Minecraft (its sea level is at Y63), and we tuned the other settings by hand until the terrain looked convincing. Plains have only small height differences, like rolling grassland. Hilly is based on the Chocolate Hills, so the terrain is smoother and the rounded mounds are more prominent. Mountains use ridged noise, which turns the smooth noise into sharp peaks that form ridges and mountain ranges. To tune the settings, we generated test maps, checked them at true scale in the 3D viewer, then lowered hilly from 4 octaves to 2 and doubled its amplitude from 24 to 52, so it looks more like the Chocolate Hills.
+
+| Type | Base | Amplitude | Base Frequency | Octaves | Ridged | Height range | Average height |
+|---|---|---|---|---|---|---|---|
+| plains | 64 | 16 | 0.005 | 2 | No | Y54 to Y73 | 63.10 |
+| hilly | 72 | 52 | 0.010 | 2 | No | Y40 to Y102 | 71.34 |
+| mountains | 100 | 90 | 0.004 | 6 | Yes | Y93 to Y188 | 148.29 |
+
+The Base is the average height, Amplitude is how far the terrain may rise or fall from it, Base Frequency sets how wide the hills are (smaller = wider), Octaves is the number of noise layers added together, and Ridged means the noise is turned into sharp ridges.
+
+The terrain is not as tall as Base ± Amplitude would allow, because the octaves partly cancel each other out, so the octave sum (fBm) rarely reaches -1 or 1. The heights also stay well inside Minecraft's world limits of Y-64 to Y319, so no column is ever clamped.
+
+We also check that the terrain is smooth enough. For every column, the step is the larger height difference to its right neighbour and to the neighbour below it. The steepest step on the whole map (dmax) must stay within a limit for each terrain type: 2 blocks for plains, 4 for hilly and 8 for mountains. The final maps' steepest steps are 1, 2 and 3 blocks, so all three pass.
+
+<p align="center">
+  <img src="results/figures/plains_1024x1024.png" width="32%" alt="Plains">
+  <img src="results/figures/hilly_1024x1024.png" width="32%" alt="Hilly">
+  <img src="results/figures/mountains_1024x1024.png" width="32%" alt="Mountains">
+</p>
+
+*The three final terrain types in our 3D viewer: plains, hilly and mountains (true scale).*
+
+### C. How the work is split on the GPU
+
+Since every column is independent, we give each column its own GPU thread. Imagine the world as a grid seen from above: one small square is one column, and one column is one thread. The function that every thread runs is called a kernel. In our kernel there is no loop over the world like in the CPU version; each thread computes only its own column and then stops.
+
+The GPU does not manage threads one by one. It groups them into blocks, and all the blocks of one launch together make up the grid. We use blocks of 16 x 16 = 256 threads, so each block covers a 16 x 16 patch of the world, and the grid has as many blocks as it takes to cover the whole world. We picked this block size because it matches Minecraft’s chunk size, which is also 16 x 16 columns.
+
+Each thread finds its column from two numbers CUDA gives it: which block it is in (blockIdx) and where it is inside that block (threadIdx). For example, thread (5, 3) of block (2, 1) computes the column at x = 2 x 16 + 5 = 37 and z = 1 x 16 + 3 = 19. This is the main part of our GPU code:
+
+```cpp
+__global__ void terrainKernelGlobal(int* out, int W, int H, int x0, int z0,
+                                    TerrainParams p, const uint8_t* perm) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;   // my column's x
+    int z = blockIdx.y * blockDim.y + threadIdx.y;   // my column's z
+    if (x < W && z < H)                              // bounds check
+        out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, perm);
+}
+```
+
+The number of blocks is rounded up, so the whole world is always covered: (W + 15) / 16 blocks across and (H + 15) / 16 blocks down. When the world size is not a multiple of 16, the blocks at the edge stick out past the world. For example, a 40 x 20 world needs 3 x 2 = 6 blocks, which is 1,536 threads for only 800 columns. That is why every thread first checks if (x < W && z < H): threads outside the world do nothing. Without this check, they would write past the end of the height array and corrupt memory. In our biggest test world, 4097 x 4097, 123,135 of the 16.9 million launched threads are idle because of this, and our tests check that every column is still correct.
+
+![](results/figures/grid_blocks.png)
+
+Figure: How threads map to columns, and why some threads are idle
+
+We chose 16 x 16 = 256 threads per block as our baseline. The GPU runs threads in groups of 32 called warps, so 256 threads is exactly 8 full warps, and each of the GTX 1660 SUPER's 22 streaming multiprocessors can hold 4 of these blocks at the same time. For RQ3, we also tested 64, 512 and 1024 threads per block.
+
+### D. The CPU and GPU versions
+
+To make the comparison fair, all five versions compute exactly the same heights with the same terrain code (terrain.h). The function that computes one column's height, heightAt(), is marked __host__ __device__, which tells the compiler to build it for both the CPU and the GPU. So the CPU and the GPU can run the same math, just in a different way.
+
+We have two CPU versions:
+
+- CPU, 1 core (sequential): a normal double for loop that goes through every column one by one. This is our baseline. Minecraft also runs most of its game logic on one main thread, because the world is updated in “ticks” and those updates have to happen in a fixed order, so splitting them across cores can cause timing problems. Newer versions do spread some of the chunk work across other threads, though.
+- CPU, all 6 cores (parallel on the CPU): the same loop, but with one extra line on top, #pragma omp parallel for. This line comes from OpenMP, a feature built into the C++ compiler that splits a loop between the CPU cores for us. Basically, it cuts the rows of the world into 6 parts, and each of the 6 cores of our i5-8400 works on its own part at the same time:
+
+```cpp
+#pragma omp parallel for                // split the rows between the cores
+for (int z = 0; z < H; z++)             // each core gets about H / 6 rows
+    for (int x = 0; x < W; x++)
+        out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, perm);
+```
+
+It ends up about 4 times faster than 1 core, not 6, mostly because the 6 cores share the same memory and caches, and the CPU runs at a slightly lower clock speed when all cores are busy.
+
+The three GPU versions all use the one-thread-per-column kernel from part C. The only thing that changes between them is where the 512-byte lookup table (the shuffled table made from the seed) is kept while the kernel runs. Every column reads this table many times, so we wanted to see if a faster type of memory would make the GPU faster (RQ3):
+
+- Global memory (gpu_global): the table stays in the GPU's main memory, the same place as the height array. This is the simplest version and our GPU baseline.
+- Constant memory (gpu_constant): the table is stored in constant memory, a small read-only memory with its own cache. This cache is very fast when all 32 threads of a warp read the same entry, because it can send one value to all of them at once. The table is copied there with cudaMemcpyToSymbol instead of cudaMemcpy, and the kernel itself stays the same.
+- Shared memory (gpu_shared): shared memory is a small, very fast memory inside each streaming multiprocessor, shared by the threads of one block. At the start of each block, the threads copy the table into it together, and then every thread reads the table from that fast copy.
+
+The shared-memory version needed the most care. All 256 threads of a block help copy the table (2 entries each), then wait at __syncthreads() until the whole table is copied, and only after that do the bounds check. The order matters: if a thread outside the world stopped before __syncthreads(), the other threads in its block would wait for it forever and the program could hang. Its part of the table would also never be copied. This is the main part of the shared-memory kernel:
+
+```cpp
+__shared__ uint8_t s_perm[512];                    // one copy per block
+int tid = threadIdx.y * blockDim.x + threadIdx.x;  // my number, 0 to 255
+int nThreads = blockDim.x * blockDim.y;            // 256 threads
+for (int i = tid; i < 512; i += nThreads)          // 1: everyone copies
+    s_perm[i] = perm[i];                           //    a few entries
+__syncthreads();                                   // 2: wait for all
+// (x and z are computed the same way as in part C)
+if (x < W && z < H)                                // 3: bounds check
+    out[(size_t)z * W + x] = heightAt(x0, z0, x, z, p, s_perm);
+```
+
+We compare how fast the three GPU versions are in the Results section (RQ3).
+
+### E. GPU statistics: atomics and reduction
+
+Besides the heights, we also wanted the GPU to compute statistics of each map: the lowest, highest and average height, how many columns hit the world limits, and the smoothness from part B (the steepest step and the average step). Before, only the CPU did this, after copying the whole map back. Now two GPU kernels do it on the heights that are already on the GPU, so only a small 40-byte result is copied back instead of the whole map (64 MB for a 4096 x 4096 world).
+
+The hard part is that millions of threads have to add their values into the same few numbers. If every thread just did sum = sum + height at the same time, they would all read the old sum and overwrite each other's work, so most of the additions would get lost. This is called a race condition: the threads run in no fixed order, so the result depends on which thread happens to read and write first, and it can be different every time we run it. We tried two ways to fix it:
+
+- Atomics only (statsKernelAtomic): every thread adds its own column straight into the one global result using atomicMin, atomicMax and atomicAdd. An atomic operation does the read, the change and the write as one step that no other thread can interrupt, so nothing gets lost. The downside is that the threads have to take turns, and with 16.8 million threads all updating the same 6 numbers, that is a very long line.
+- Shared-memory reduction (statsKernelReduce): each block of 256 threads first combines its own values in shared memory, and then only one thread per block adds the block's result to the global result. At 4096 x 4096, each of the 6 numbers then gets about 65,000 atomic updates instead of 16.8 million.
+
+Inside each block, the reduction works in halving rounds. First, every thread puts its value in shared memory. Then threads 0 to 127 each add the value 128 places after theirs, then threads 0 to 63 add the value 64 places after theirs, and so on. After 8 rounds, thread 0 holds the total of the whole block. After every round, all threads wait at __syncthreads(), so nobody reads a value that is still being changed. The same rounds work for the minimum and the maximum, using min or max instead of +:
+
+```cpp
+// only the sum is shown; min, max and the others work the same way
+if (i < n) sSum[t] = h[i];             // 1: my column's height ...
+else       sSum[t] = 0;                //    ... or 0 if I have no column
+__syncthreads();
+for (int s = 128; s > 0; s >>= 1) {    // 2: halve: 128, 64, ..., 1
+    if (t < s) sSum[t] += sSum[t + s];
+    __syncthreads();
+}
+if (t == 0)                            // 3: one atomic per block
+    atomicAdd(&out->hsum, (unsigned long long)sSum[0]);
+```
+
+Partial blocks matter here too. In the reduction kernel, threads without a column cannot just stop early like in part C, because every thread has to reach every __syncthreads(), or the block could hang. So they stay and put in a neutral value that cannot change the answer: 0 for the sums, a very high number for the minimum and a very low number for the maximum. The atomics kernel has no __syncthreads(), so there, threads outside the world can simply stop.
+
+The sums use 64-bit numbers, because the total height of a 4097 x 4097 map (16.8 million columns) can go past the 32-bit limit of about 2.1 billion. Also, since all of these values are whole numbers, the order in which the threads add them does not change the result, so the GPU's statistics must be exactly equal to the CPU's. We compare the speed of both versions in the Results section.
+
+## 4. Testing Methodology
+
+We tested two things. First, does the GPU give exactly the right answer? Second, are our speed measurements fair? All the tests and benchmarks are built into our program, so one run does everything and saves the results as CSV files.
+
+### A. Correctness tests
+
+We didn't just look at the terrain and say it looks right. Every GPU version is compared column by column with the CPU version, on 162 different settings. These are all the combinations of 9 world sizes, 2 seeds, 3 origins and 3 terrain types (9 x 2 x 3 x 3 = 162):
+
+- World sizes: we picked 9 sizes on purpose (see the table below). Most of them are not multiples of 16, so the GPU gets partial blocks, very thin worlds, and a world with more than 16 million columns.
+
+| World size | Why we picked it |
+|---|---|
+| 1 x 1 | The smallest possible world: 1 column, so 255 of the 256 threads in the block are idle |
+| 3 x 3 | A tiny world that fits inside one block |
+| 2 x 100 | Very thin and tall |
+| 100 x 2 | Very wide and short |
+| 15 x 17 | Just under and just over 16 (one block) |
+| 17 x 5 | One column more than a block is wide |
+| 255 x 257 | Just under and just over 256 |
+| 1001 x 777 | Odd sizes with partial blocks on two sides |
+| 4097 x 4097 | The biggest: 16.8 million columns, one more than 4096 in each direction |
+
+- Seeds: our main seed (3762183612631) and a second test seed (42), so we know it works for more than one world.
+- Origins: (0, 0), (-5000, 3000) and (1000000, -1000000), so we also test negative and very far-away coordinates, like walking really far from spawn in Minecraft.
+
+For each case, the test checks five things:
+
+- Poison first (finding blank columns): before the kernel runs, we fill the whole height array with a marker value. If the GPU skipped a column, the marker would still be there and the test would fail.
+- Same heights as the CPU: we allowed a difference of at most 1 block in at most 0.01% of the columns, in case the floating-point rounding is different, but in the end the difference was 0 everywhere. This is also thanks to turning off one GPU math shortcut, which we explain below.
+- Same answer twice: two GPU runs must give identical results, as a double check.
+- Nothing written outside the array: we put 64 extra guard values right after the array, and they must stay untouched. If any of them changed, a thread wrote somewhere it shouldn't, so this proves that the bounds check from part C works.
+- Smooth enough: the steepest step must stay within the terrain type's limit from part B, so there are no weird walls or spikes in the terrain. Mountains get a looser limit (8 blocks) because steep cliffs are normal there, and they still stay well under it.
+
+The GPU statistics from part E are tested on the same 162 settings. Their six results are whole numbers, so they must be exactly the same as the CPU's, not just close.
+
+To make the CPU and GPU heights match exactly, we had to turn off one GPU compiler setting. By default, the GPU compiler merges a x b + c into one fused multiply-add instruction, which rounds the result only once instead of twice. That is slightly more accurate, but it means the GPU's numbers can come out a tiny bit different from the CPU's. With --fmad=false, the GPU rounds exactly like the CPU, and our program checks at start-up that this setting is really on.
+
+Results: all 486 height cases passed (162 for each of the 3 GPU versions), and all 324 statistics cases passed (162 for each of the 2 versions). Out of 951,991,434 compared columns, 0 were different.
+
+### B. Benchmarks
+
+For the speed tests, we wanted the comparison to be fair, so we followed the same rules every time:
+
+- Same PC, same seed and same settings for every version: Intel Core i5-8400 (6 cores), GTX 1660 SUPER, Windows 10, CUDA 13.5, and Visual Studio 2026 (version 18.11.1) with a Release build. We use Release because a Debug build turns off the compiler's optimizations, which would make the CPU look much slower than it really is.
+- Each case runs once as a warm-up that we throw away, then 30 more times, and we report the median (the middle value), so one random slow run doesn't change the result. The warm-up run is often slower because of one-time delays, like loading the code and data into memory and caches for the first time, not because of the computing itself.
+- Before each GPU case, the GPU runs for 0.5 seconds first, because it goes into power-saving mode while the CPU versions are being timed.
+- The GPU is timed with CUDA events, which are time markers that the GPU itself records. This gives us three separate times for every run: copying the lookup table in, the kernel (computing the heights), and copying the heights back. We need the two copies because the CPU and the GPU have separate memory: the table is made on the CPU from the seed, so it has to be sent to the GPU first, and the finished heights end up in the GPU's memory, so they have to be sent back before the CPU can save or check them.
+- The CPU versions are timed with C++'s steady clock (std::chrono::steady_clock), which measures the real time that passed.
+- Starting the GPU and reserving its memory (about 0.2 seconds) happens once at the start and is not part of any timing.
+
+Our main speedup is the CPU time divided by the GPU's total time, including the copies, so the comparison is fair to the CPU. We also show the kernel-only speedup, which shows how fast the GPU would be if copying were free.
+
+We ran four experiments:
+
+- World size (RQ1, RQ4): 7 sizes from 16 x 16 to 4096 x 4096, for all three terrain types and all five versions.
+- Octaves (RQ2): 1, 2, 4, 6 and 8 octaves, hilly, 1024 x 1024.
+- Threads per block (RQ3): 64, 256, 512 and 1024 threads per block, for all three GPU versions, hilly, at 1024 x 1024 and 4096 x 4096.
+- GPU statistics: atomics vs. reduction vs. copying the heights back and computing them on the CPU, hilly, all 7 sizes.
+
+Everything is saved as CSV files in the results folder, and our Python script (viewer/plots.py) turns them into the graphs and tables in the Results section. A full run takes about 10 minutes.
+
+## 5. Screenshots
+
+This section shows our program running on our test PC. Each screenshot is labeled with the command we ran.
+
+### A. `TerrainGen\x64\Release\TerrainGen.exe maps`
+
+![The environment check (CPU, GPU, CUDA 13.5, FMA turned off) and the three final 1024 x 1024 maps with their heights and smoothness.](results/screenshots/maps.jpg)
+
+*The environment check (CPU, GPU, CUDA 13.5, FMA turned off) and the three final 1024 x 1024 maps with their heights and smoothness.*
+
+### B. `TerrainGen\x64\Release\TerrainGen.exe test`
+
+![All 486 height tests and all 324 statistics tests passed, with a height difference of 0.](results/screenshots/test.jpg)
+
+*All 486 height tests and all 324 statistics tests passed, with a height difference of 0.*
+
+### C. `TerrainGen\x64\Release\TerrainGen.exe bench`
+
+![World-size benchmark: CPU 1 core (sequential), CPU 6 cores and the three GPU versions, with the copy and kernel times and the speedups.](results/screenshots/bench.jpg)
+
+*World-size benchmark: CPU 1 core (sequential), CPU 6 cores and the three GPU versions, with the copy and kernel times and the speedups.*
+
+### D. `TerrainGen\x64\Release\TerrainGen.exe octaves`
+
+![Octave benchmark (RQ2): hilly, 1024 x 1024, from 1 to 8 octaves.](results/screenshots/octaves.png)
+
+*Octave benchmark (RQ2): hilly, 1024 x 1024, from 1 to 8 octaves.*
+
+### E. `TerrainGen\x64\Release\TerrainGen.exe blocks`
+
+![Threads-per-block benchmark (RQ3): 64 to 1024 threads per block, for all three GPU versions.](results/screenshots/blocks.png)
+
+*Threads-per-block benchmark (RQ3): 64 to 1024 threads per block, for all three GPU versions.*
+
+### F. `TerrainGen\x64\Release\TerrainGen.exe stats`
+
+![GPU statistics: atomics vs. shared-memory reduction vs. copying the heights back and computing them on the CPU.](results/screenshots/stats.jpg)
+
+*GPU statistics: atomics vs. shared-memory reduction vs. copying the heights back and computing them on the CPU.*
+
+### G. `py viewer\viewer.py results\plains_1024x1024.bin`
+
+![The final plains terrain in our 3D viewer (true scale).](results/figures/plains_1024x1024.png)
+
+*The final plains terrain in our 3D viewer (true scale).*
+
+### H. `py viewer\viewer.py results\hilly_1024x1024.bin`
+
+![The final hilly terrain in our 3D viewer (true scale).](results/figures/hilly_1024x1024.png)
+
+*The final hilly terrain in our 3D viewer (true scale).*
+
+### I. `py viewer\viewer.py results\mountains_1024x1024.bin`
+
+![The final mountains terrain in our 3D viewer (true scale).](results/figures/mountains_1024x1024.png)
+
+*The final mountains terrain in our 3D viewer (true scale).*
+
+### J. `py viewer\plots.py`
+
+![plots.py turning the CSV files into the graphs and summary tables.](results/screenshots/plots.png)
+
+*plots.py turning the CSV files into the graphs and summary tables.*
+
+### K. Visual Studio Build confirmation
+
+![The program builds without errors in Visual Studio (Release, x64).](results/screenshots/vs_build.png)
+
+*The program builds without errors in Visual Studio (Release, x64).*
+
+### L. Visual Studio project settings (--fmad=false)
+
+![Our CUDA settings in Visual Studio, including --fmad=false, so the GPU rounds the same way as the CPU.](results/screenshots/vs_settings.png)
+
+*Our CUDA settings in Visual Studio, including --fmad=false, so the GPU rounds the same way as the CPU.*
+
+## 6. Results and Discussion
+
+In this section, “GPU” means our global-memory version (our GPU baseline), unless we are comparing memory types. All times are medians of 30 runs, and all speedups include the copies unless we say otherwise.
+
+### A. Correctness
+
+Before looking at speed, we checked that the GPU's terrain is actually correct. All 486 height test cases and all 324 statistics test cases passed. Out of 951,991,434 compared columns, 0 were different, so all three GPU versions make exactly the same terrain as the CPU, bit for bit, including the partial blocks and the far-away origins. This also shows that floating-point math does not have to make the CPU and GPU disagree. With the same code, the same 32-bit precision and --fmad=false, the CPU and the GPU produce exactly the same values.
+
+### B. RQ1: When does the GPU start to win?
+
+This was our main question: we wanted to find out how big the world has to be before the GPU becomes faster than the CPU. The table below shows the GPU's speedup against 1 CPU core and against all 6 cores, for every world size and terrain type. Speedup is the CPU time divided by the GPU's total time (copies included), so anything below 1x means the CPU was faster.
+
+| World size | Plains (1 core / 6 cores) | Hilly (1 core / 6 cores) | Mountains (1 core / 6 cores) |
+|---|---|---|---|
+| 16 x 16 | 0.1x / 0.1x | 0.2x / 0.05x | 0.5x / 0.1x |
+| 32 x 32 | 0.8x / 0.3x | 0.7x / 0.2x | 1.4x / 0.3x |
+| 48 x 48 | 1.7x / 0.6x | 1.8x / 0.4x | 4.8x / 0.9x |
+| 64 x 64 | 2.7x / 0.5x | 3.0x / 0.6x | 8.9x / 2.4x |
+| 256 x 256 | 20.9x / 4.2x | 21.9x / 5.2x | 60.7x / 16.7x |
+| 1024 x 1024 | 46.7x / 11.8x | 46.5x / 11.9x | 114.4x / 33.1x |
+| 4096 x 4096 | 47.6x / 12.4x | 48.8x / 12.2x | 127.3x / 33.6x |
+
+![Time to make one world for each version, by world size (log scale).](results/plots/time_vs_size.png)
+
+*Time to make one world for each version, by world size (log scale).*
+
+![GPU speedup including the copies, against 1 CPU core and against all 6 cores.](results/plots/speedup_vs_size.png)
+
+*GPU speedup including the copies, against 1 CPU core and against all 6 cores.*
+
+For small worlds, the CPU wins. Every GPU run has a fixed cost of about 0.05 ms, mostly from the two copies (copying the table in and copying the heights back, about 0.025 ms each, even when there is almost nothing to copy) and from launching the kernel. 1 CPU core makes a whole 16 x 16 plains world in only 0.010 ms, so the GPU loses before it even starts.
+
+Once the world is big enough to pay back that fixed cost, the GPU wins, massively. It beats 1 CPU core from 32 x 32 for mountains and 48 x 48 for plains and hilly, and it beats all 6 cores from 64 x 64 for mountains and 256 x 256 for plains and hilly. Mountains cross over first because every column needs more work (6 octaves and ridged noise instead of 2 octaves), so the CPU gets slow sooner.
+
+At 4096 x 4096, the GPU is 47.6 to 127.3 times faster than 1 core and 12.2 to 33.6 times faster than 6 cores. Above 1024 x 1024, the speedup almost stops growing (plains: 46.7x, then 47.6x), because the time to copy the heights back grows at the same rate as the CPU's work. Part C explains this.
+
+So the GPU pays off more and more as the world gets bigger, but the speedup eventually flattens out. The fixed cost stops mattering, but the time to copy the heights back keeps growing just as fast as the CPU's work, so the GPU can't pull further ahead.
+
+### C. RQ4: Copying is most of the GPU's time
+
+Part B showed that the speedup stops growing for big worlds. This part explains why. For every GPU run, we timed three steps separately: copying the lookup table in, the kernel (computing the heights), and copying the heights back to the CPU. The picture below shows one run at 4096 x 4096 (hilly):
+
+![One GPU run, hilly 4096 x 4096: copying the heights back takes much longer than computing them.](results/figures/gpu_timeline.png)
+
+*One GPU run, hilly 4096 x 4096: copying the heights back takes much longer than computing them.*
+
+Copying the table in takes 0.04 ms, the kernel takes 1.00 ms, and copying the heights back takes 13.62 ms. So the GPU spends more than 13 times longer moving the heights than computing them. If the copies were free, the kernel alone would be 714 times faster than 1 CPU core, but with the copies it is 48.8 times faster. Imagine you are building with Lego: snapping the whole build together (the kernel) takes 1 ms, but carrying the finished build to the other room (back to the CPU) takes 13.6 ms.
+
+![Share of the GPU's total time spent copying, for every world size and terrain type.](results/plots/gpu_time_breakdown.png)
+
+*Share of the GPU's total time spent copying, for every world size and terrain type.*
+
+It is the same at every world size: copying is 83% to 96% of the GPU's total time. Mountains have the lowest share (83% at 4096 x 4096), because each column needs more math, so the kernel takes longer and the copy is a smaller part of the total.
+
+The reason is the road between the CPU and the GPU. Inside the GPU, memory moves at up to 336 GB/s, but the heights have to travel to the CPU's memory through the PCIe slot on the motherboard. For our 64 MB of heights, we measured about 4.9 GB/s, which is almost 70 times slower. Every column produces 4 bytes that have to make this trip, so the copy time grows at exactly the same rate as the world size, and so does the CPU's work. That is why the speedup in part B flattens out.
+
+So for our project, moving the data decides the GPU's total time, not the computation time. If the heights did not have to come back to the CPU, for example if a game drew them straight from the GPU's memory, or if we only needed a few numbers about them like in part G, the GPU's advantage would be about 15 times bigger. Unfortunately, our program needs the heights back on the CPU (to check them against the CPU version and to save them for the viewer), so this copy is our bottleneck.
+
+### D. RQ2: More octaves, bigger GPU advantage
+
+Our second question was what happens when every column needs more work. Each octave is one more layer of noise, so more octaves means more math for every column. To test only this, we kept the world at 1024 x 1024 and the terrain at hilly, and only changed the number of octaves from 1 to 8. All times are in milliseconds:
+
+| Octaves | CPU 1 core | CPU 6 cores | GPU kernel | GPU total | vs 1 core | vs 6 cores | Copy share |
+|---|---|---|---|---|---|---|---|
+| 1 | 26.56 | 5.35 | 0.041 | 0.92 | 28.8x | 5.8x | 95.5% |
+| 2 | 44.27 | 11.28 | 0.067 | 0.97 | 45.7x | 11.7x | 93.1% |
+| 4 | 86.62 | 24.15 | 0.125 | 1.07 | 80.8x | 22.5x | 88.3% |
+| 6 | 155.77 | 39.07 | 0.208 | 1.25 | 124.8x | 31.3x | 83.3% |
+| 8 | 257.86 | 53.36 | 0.326 | 1.30 | 198.0x | 41.0x | 75.0% |
+
+![Left: time to make one world for each version (log scale). Right: the GPU's speedup with the copies included.](results/plots/octaves.png)
+
+*Left: time to make one world for each version (log scale). Right: the GPU's speedup with the copies included.*
+
+The CPU's time grows almost in step with the number of octaves. Going from 1 to 8 octaves, 1 CPU core goes from 26.6 ms to 257.9 ms, almost 10 times slower, because it has to compute every octave for every column, one after the other. The GPU kernel also gets slower (0.041 ms to 0.326 ms), but the GPU's total time barely moves, from 0.92 ms to only 1.30 ms.
+
+This is because of what we found in part C. More octaves does not change the number of heights, so copying them back takes about the same time (around 0.9 ms for the 4 MB of heights) no matter how many octaves we use. The extra octaves only add to the kernel, which is the small part of the GPU's time. So the copy share drops from 95.5% to 75.0%, and the speedup grows from 28.8x to 198x against 1 core, and from 5.8x to 41x against all 6 cores.
+
+The copy is basically just a fixed delivery fee. If we only order a little, the delivery fee is most of the bill, but the bigger the order, the less the fee matters. This is also why mountains, which use 6 octaves and ridged noise while plains and hilly only use 2, reach 127.3x against 1 core, while the other two only reach around 48x.
+
+So the more work each column needs, the more the GPU pulls ahead. Real game terrain usually stacks many more layers of noise than our hilly preset, so that is exactly where the GPU is most worth it. For example, games like Minecraft also use extra layers of noise to decide the biomes, such as snow, grassland and desert, on top of the height itself.
+
+### E. RQ3: Does the number of threads per block matter?
+
+The first half of our third question was about the block size. In part C of the Design Methodology, we chose 16 x 16 blocks (256 threads), the same size as a Minecraft chunk. To check if this was a good choice, we also tried 8 x 8 (64 threads), 32 x 16 (512 threads) and 32 x 32 (1024 threads, the most CUDA allows in one block), on hilly at 1024 x 1024 and 4096 x 4096. The table shows our global-memory version (times in ms):
+
+| Block | Threads per block | Kernel, 1024 x 1024 | Kernel, 4096 x 4096 | Total, 4096 x 4096 | vs 1 core (4096) |
+|---|---|---|---|---|---|
+| 8 x 8 | 64 | 0.066 | 1.00 | 14.6 | 49.0x |
+| 16 x 16 | 256 | 0.067 | 1.01 | 14.6 | 49.1x |
+| 32 x 16 | 512 | 0.071 | 1.08 | 14.9 | 48.0x |
+| 32 x 32 | 1024 | 0.077 | 1.17 | 15.0 | 47.7x |
+
+![Kernel time for each block size and lookup-table memory type (hilly). Part F covers the memory types, so here we only look at the blue bars (global memory).](results/plots/blocks.png)
+
+*Kernel time for each block size and lookup-table memory type (hilly). Part F covers the memory types, so here we only look at the blue bars (global memory).*
+
+8 x 8 and 16 x 16 are basically tied, and the bigger blocks get slower. At 4096 x 4096, 32 x 16 is about 7% slower than 16 x 16, and 32 x 32 (1024 threads) is about 17% slower than the fastest size, 8 x 8. The 1024 x 1024 world shows the same pattern.
+
+We believe this happens because of how the blocks are handed out to the SMs. An SM (streaming multiprocessor) is basically one of the GPU's mini-processors: our GTX 1660 SUPER has 22 of them, each with 64 CUDA cores, and the GPU gives every block to one SM to run. Each SM can hold at most 1024 threads at a time. With 16 x 16 blocks, an SM holds 4 blocks, and when one block finishes, a new one can immediately start in its place. With 32 x 32 blocks, one block fills the entire SM, so the SM can only start the next block when all 32 warps of the current block are done. Some warps finish a bit earlier than others, so for a moment, part of the SM sits idle while it waits for the slowest warp.
+
+Imagine splitting a class into groups for a task. If the groups are too small, the teacher can only keep track of so many groups at once (an SM can hold at most 16 blocks), so some seats stay empty. We did not test blocks that small, since 8 x 8 is the smallest size that still fills an SM (16 x 64 = 1024 threads). If the whole class is one big group, one slow person drags the entire group, and nobody can start the next task until they finish. A few medium groups is the sweet spot: if one group is slow, the other groups just keep going. We did not measure this directly (that would need a profiler), so this is our best explanation of the numbers.
+
+In the end, the block size barely changes the total time. At 4096 x 4096, all four sizes are between 47.7x and 49.1x faster than 1 CPU core, because copying (part C) is still most of the GPU's time. So 16 x 16 was a good choice: it is one of the two fastest, and it matches Minecraft's 16 x 16 chunks, which makes the code easy to picture.
+
+### F. RQ3: Where should the lookup table be kept?
+
+The second half of RQ3 was about where to keep the 512-entry lookup table (the shuffled list of numbers made from the seed, which the noise uses to pick its random-looking directions): in global memory, in constant memory, or in shared memory (part D of the Design Methodology explains the three versions). Everything else in the three kernels is the same, so any difference in time comes only from where the table is read from. The table shows the kernel times in ms, with 16 x 16 blocks:
+
+| Test | Global | Constant | Shared |
+|---|---|---|---|
+| Plains, 4096 x 4096 (2 octaves) | 0.97 | 0.97 | 1.23 |
+| Hilly, 4096 x 4096 (2 octaves) | 1.00 | 1.00 | 1.25 |
+| Mountains, 4096 x 4096 (6 octaves) | 2.84 | 2.90 | 3.11 |
+| Hilly, 1024 x 1024, 1 octave | 0.041 | 0.041 | 0.056 |
+| Hilly, 1024 x 1024, 6 octaves | 0.208 | 0.248 | 0.223 |
+| Hilly, 1024 x 1024, 8 octaves | 0.326 | 0.707 | 0.340 |
+
+![Left: kernel time for each memory type at 4096 x 4096. Right: kernel time as we add octaves (hilly, 1024 x 1024).](results/plots/memory.png)
+
+*Left: kernel time for each memory type at 4096 x 4096. Right: kernel time as we add octaves (hilly, 1024 x 1024).*
+
+Global memory was the fastest, or tied for the fastest, in every test. This surprised us at first, since constant and shared memory are supposed to be the faster and more optimal memories.
+
+Constant memory ties with global from 1 to 4 octaves, but at 8 octaves it is 2.17 times slower (0.707 ms vs. 0.326 ms). Constant memory is only fast when all 32 threads of a warp read the same entry, because then it reads that entry once and broadcasts it to all of them. When the threads need different entries, the reads are served one after another. Each octave doubles the frequency, so the noise cells get smaller. At octave 1, one cell is 100 columns wide, so neighbouring threads all read the same entries. By octave 8, a cell is less than 1 column wide, so almost every thread in the warp needs different entries, as the picture below shows.
+
+![How many different noise cells 16 neighbouring columns land in, at octaves 1, 6 and 8 (hilly).](results/figures/constant_cells.png)
+
+*How many different noise cells 16 neighbouring columns land in, at octaves 1, 6 and 8 (hilly).*
+
+To better understand this, imagine a teacher answering questions from the class. If everyone asks the same question, she answers once and everyone hears it. If all 32 students ask different questions, she has to answer them one by one. This also explains why mountains barely change (2.90 ms with constant vs. 2.84 ms with global): their base frequency is lower (0.004 instead of 0.010), so even at their 6th octave, a cell is still about 8 columns wide, and neighbouring threads still mostly read the same entries.
+
+Shared memory, on the other hand, is about 25% slower for plains and hilly at 4096 x 4096. Our table is only 512 bytes, so in global memory it most likely stays in the GPU's fast cache after the first few reads, and reading it from shared memory is not any faster. But the shared version has an extra job: every block first copies the whole table into shared memory and waits at __syncthreads() before it can start. A 4096 x 4096 world has 65,536 blocks, so this copy happens 65,536 times. For mountains, the extra copy matters less (about 10% slower), because each column does more math, so the copy is a smaller part of each block's time. So shared memory is slower because the cached table in global memory is already about as fast to read, and copying the table into shared memory for every block just wastes time.
+
+For our project, we conclude that global memory was the simplest and best one. The special memories only help when the way the data is read fits them: constant memory when the whole warp reads the same entry, and shared memory when data is reused a lot and is not already in the cache. Our table fit neither, and we only found that out by measuring. So with only one small, fixed table that every block reads, global memory is the best choice. Shared memory would be worth it for data that a block reuses many times and that is too big to stay in the cache, or for threads that work together, like the reduction in part G. Constant memory would be worth it for values that every thread reads at the same time, like the terrain settings (A, B and f0), which are the same for every column. CUDA already keeps kernel parameters like these in constant memory.
+
+### G. GPU statistics: atomics vs. reduction
+
+Besides the heights, we also made the GPU compute the statistics of each map (part E of the Design Methodology): the lowest, highest and total height, the number of clamped columns, the steepest step and the sum of all steps. We use these values to describe each terrain type (for example, to check the smoothness limits from part B of the Design Methodology) and to check the GPU's results against the CPU's. We compared three ways: the GPU with atomics, the GPU with a shared-memory reduction, and the normal way, which is copying all the heights back and computing the statistics on 1 CPU core. Times are in ms, on hilly:
+
+| World | Atomics kernel | Reduction kernel | Reduction faster by | Reduction total | Copy back + CPU | Reduction vs. copy + CPU |
+|---|---|---|---|---|---|---|
+| 16 x 16 | 0.0035 | 0.0042 | 0.9x | 0.053 | 0.025 | 0.5x |
+| 64 x 64 | 0.0077 | 0.0042 | 1.9x | 0.054 | 0.038 | 0.7x |
+| 256 x 256 | 0.079 | 0.010 | 7.8x | 0.057 | 0.29 | 5.2x |
+| 1024 x 1024 | 1.21 | 0.108 | 11.2x | 0.155 | 4.02 | 26.0x |
+| 4096 x 4096 | 19.16 | 1.59 | 12.1x | 1.73 | 64.85 | 37.5x |
+
+![GPU statistics: atomics vs. shared-memory reduction vs. copying the heights back and computing them on the CPU (hilly).](results/plots/stats.png)
+
+*GPU statistics: atomics vs. shared-memory reduction vs. copying the heights back and computing them on the CPU (hilly).*
+
+We observed that both GPU versions are correct: all 324 statistics tests matched the CPU exactly. For tiny worlds, atomics and the reduction take about the same time, but from 256 x 256 the reduction pulls ahead, and at 4096 x 4096 it is 12.1 times faster (1.59 ms vs. 19.16 ms). With atomics, every thread adds its values straight into the 6 global results, so at 4096 x 4096 about 16.8 million threads line up to update the same few numbers, one at a time. With the reduction, each block of 256 threads first combines its own values in shared memory, so only one thread per block updates the global results, about 65,000 updates instead of 16.8 million.
+
+We can describe atomics as an election where all 16.8 million voters drop their ballots into one ballot box, one person at a time. The reduction on the other hand is like how every barangay counts its own votes first and then sends only its total to the main count.
+
+However, the bigger win is against the CPU. This is the situation part C talked about, where the heights do not have to come back. Instead of copying 64 MB of heights back, the GPU only sends back the 40-byte result. So at 4096 x 4096, the reduction takes 1.73 ms in total, which is 37.5 times faster than copying the heights back and computing the statistics on the CPU (64.85 ms). For worlds of 64 x 64 and below, the CPU way still wins because of the same fixed GPU cost from part B. In other words, we only copy back a 40-byte result that already contains every statistic we need, instead of sending the entire map back and having the CPU go through every column.
+
+This also connects to part F. Shared memory was slower for the lookup table, but here it is the reason the reduction is so fast, because the threads of a block actually work together and reuse each other's results. So shared memory is not simply fast or slow, it depends on the job.
+
+### H. Summary of findings
+
+To wrap up this section, here are our expounded answers to the research questions.
+
+- RQ1 (when the GPU starts to win): the CPU wins for tiny worlds because of the GPU's fixed cost of about 0.05 ms. The GPU beats 1 CPU core from 32 x 32 (mountains) or 48 x 48 (plains and hilly), and all 6 cores from 64 x 64 (mountains) or 256 x 256 (plains and hilly). At 4096 x 4096, it is 47.6 to 127.3 times faster than 1 core and 12.2 to 33.6 times faster than 6 cores. In short, the GPU computes much faster, but it pays a fixed cost on every run, while the CPU's time keeps growing with the map size. So the GPU only wins once the world is big enough for the CPU's work to outgrow that fixed cost.
+- RQ2 (more octaves): more work per column helps the GPU. Going from 1 to 8 octaves, the speedup against 1 core grows from 28.8x to 198x, because the CPU's time grows with every octave while the GPU's total time barely moves. Both the CPU and the GPU have to compute every octave for every column, but the GPU does it for thousands of columns at the same time, so each extra octave only adds a little to its kernel time. Meanwhile, the copy back, which is the GPU's real bottleneck, stays the same, because more octaves does not mean more heights.
+- RQ3 (threads per block): the block size barely matters. 8 x 8 and 16 x 16 are tied for the fastest, and 32 x 32 (1024 threads) is about 17% slower, but the total speedup only changes between 47.7x and 49.1x. We need a good balance: blocks big enough to fill an SM (blocks that are too small leave empty seats), but not so big that one slow warp can drag the entire block.
+- RQ3 (memory type): global memory was the best place for our small lookup table. Constant memory is 2.17 times slower at 8 octaves, and shared memory is about 25% slower. This is because the table is small and the same for every thread, so it already stays in the GPU's cache. It is like the Eiffel Tower: everyone in Paris can already see it, so building a copy of it in every neighbourhood (shared memory) just wastes time. Shared memory is better when each group needs its own data, like each group having its own landmark. Constant memory only works well when the whole warp looks at the same spot at the same time, which stops being true at high octaves.
+- RQ4 (copying): copying is 83% to 96% of the GPU's total time, and it is why the speedup flattens out above 1024 x 1024. At 4096 x 4096, the kernel alone is 714 times faster than 1 core, but only 48.8 times faster with the copies. The GPU is fast because every thread computes its own column at the same time, but the heights still have to come back, because the CPU is where our program actually uses them (checking them, saving them and showing them in the viewer).
+- GPU statistics: the shared-memory reduction is 12.1 times faster than atomics, and since only 40 bytes come back, it is 37.5 times faster than copying the heights back and computing the statistics on the CPU. Each block first adds up its own part in shared memory, so we basically have a hierarchy, like the barangay count in part G. This is more organized than every single thread waiting in line to update the same global numbers with atomics.
+
+Overall, the GPU wins by a lot once the world is big enough, but our biggest limit was not the GPU's math, it was moving the data between the GPU and the CPU.
+
+## 7. AHA moments
+
+We were quite surprised by the results. We expected the GPU to be faster at computing, which was true, but its main problem was copying the heights back to the CPU. This taught us that the GPU wins the most when the data stays on it. For example, games render on the GPU and send the image straight to the screen, without copying it back to the CPU. The CPU is still the main processor: it runs the OS and our program and decides what the GPU does, so it is really about balancing the work between the two.
+
+We also did not expect the CPU to win at all, but it was faster for small maps. Every GPU run has a fixed cost of about 0.05 ms for launching the kernel and starting the two copies, even when there is almost nothing to copy, while 1 CPU core finishes a whole 16 x 16 map in only 0.010 ms.
+
+We were confused about why global memory was the fastest place for the lookup table, since constant and shared memory are supposed to be the "fast" memories. It turns out that because the table is small and the same for every thread, it already stays in the GPU's cache. Shared memory only helped when the threads worked together, like in the statistics reduction.
+
+We also learned that one line in the wrong place can freeze the GPU. In the shared-memory kernel, the bounds check has to come after __syncthreads(). When the world size is not a multiple of 16, the last blocks hang over the edge of the world, so some of their threads are outside it. If those threads quit early because of the bounds check, they never reach __syncthreads(), and the rest of the block waits for them forever, so the program would hang.
+
+We expected bigger blocks to be faster, but 1024-thread blocks were about 17% slower. One block fills a whole SM, so one slow warp can hold up the entire block, which is why it is better to have a balance.
+
+We expected very small differences between the CPU's and the GPU's math, because the GPU normally uses FMA, which merges a × b + c into one step with only one rounding, while the CPU rounds twice. After turning FMA off with --fmad=false, the results matched exactly: 0 out of 951,991,434 columns were different.
+
+When we first looked at the 3D models, we were confused about why the mountains looked so pointy. We had forgotten to adjust the z-scale, a multiplier for height, so every map was drawn 4 times taller. After setting it to 1, we also retuned plains (they looked too flat) and hilly (it did not look like the round, smooth curves of real hills).
+
+We also found out that prefetching managed memory (cudaMemPrefetchAsync), which works on Google Colab's Linux machines, is not available on Windows, even though our GPU supports it. So we used normal cudaMalloc and cudaMemcpy instead.
+
+Octaves are basically layers: each one adds smaller and weaker bumps that push the height up or down. For mountains, we flipped the noise to make sharp ridges, which gives an average slope of about 40 degrees.
+
+## 8. Limitations
+
+Prefetching is not available on Windows. Our GPU supports cudaMemPrefetchAsync, but the Windows driver does not allow it for managed memory. So we used cudaMalloc and cudaMemcpy instead. This did not affect our results, since explicit copies are what we timed anyway.
+
+We only tested on one machine (Intel i5-8400 and GTX 1660 SUPER, PCIe 3.0). The exact numbers, like where the GPU starts to win and how big the speedups are, will be different on other CPUs, GPUs and motherboards. A faster PCIe connection would also make the copy back cheaper.
+
+Copying back is our biggest bottleneck, and we cannot avoid it in this program. The heights have to come back to the CPU so we can check them, save them and show them in the viewer, so copying stays 83% to 96% of the GPU's total time.
+
+Our timings do not include the GPU's one-time setup (about 0.2 s for starting the GPU and allocating memory). This is fair for a program that makes many maps, like a game, but if we only needed one small map, the CPU would be faster overall.
+
+Some of our explanations are our best explanations, not measured. For example, why 1024-thread blocks are slower (part E) and why shared memory is slower (part F). The measurements themselves show these results clearly, but confirming the reasons would need a profiler like NVIDIA Nsight Compute, which we did not use.
+
+We only generate heights. Real games like Minecraft also generate caves, biomes, ores and structures like villages. These were outside the scope of this project. They would probably favour the GPU even more, since they add more noise per column (like RQ2), but 3D caves would also mean much more data to copy back.
+
+## 9. Conclusion
+
+In conclusion, the answer to "when does CUDA beat sequential C++?" is that it depends on the job. For our terrain generator, the GPU beat 1 CPU core once the world was 32 x 32 to 48 x 48 columns, and all 6 cores at 64 x 64 to 256 x 256. At 4096 x 4096, it was 47.6 to 127.3 times faster than 1 core. The GPU pulled further ahead when each column needed more math (198x at 8 octaves), and it did best when the data did not have to come back to the CPU (37.5x for the statistics).
+
+In general, the GPU is best when there is a lot of the same, independent work, like computing millions of columns that do not need each other. The CPU is better for small jobs, where the GPU's fixed cost is bigger than the work itself, and for jobs where each step needs the result of the step before it, which cannot be split across thousands of threads. So the best results come from using both: the CPU runs the program and decides what to do, and the GPU does the heavy, repetitive math, ideally keeping the results on the GPU instead of sending them back.
+
+## 10. AI usage declaration
+
+*(to be added)*
+
+## 11. References
+
+C2ME. (n.d.). *Concurrent chunk management engine* [Mod]. CurseForge. https://www.curseforge.com/minecraft/mc-mods/c2me
+
+Green, S. (2005). Implementing improved Perlin noise. In M. Pharr (Ed.), *GPU Gems 2* (pp. 409–416). Addison-Wesley. https://developer.nvidia.com/gpugems/GPUGems2/gpugems2_chapter26.html
+
+Minecraft height limit 2026 – How high can you build? (Y=-64 to 319). (n.d.). BlockMosaic. https://mcimagetool.com/blog/minecraft-height-limit/
+
+NVIDIA Corporation. (n.d.). *CUDA C++ programming guide*. https://docs.nvidia.com/cuda/cuda-c-programming-guide/
+
+Patel, A. J. (2015). *Making maps with noise functions*. Red Blob Games. https://www.redblobgames.com/maps/terrain-from-noise/
+
+Perlin, K. (2002). Improving noise. *ACM Transactions on Graphics, 21*(3), 681–682. https://doi.org/10.1145/566654.566636
+
+
 ---
 
 # Mid-project update (Milestone #2, Week 10)
+
+> **Note:** this is our mid-project update, kept as it was submitted. Its numbers and graphs are from the mid-milestone run (the graphs are saved in [`results/mid_milestone/`](results/mid_milestone/)). The final numbers are in the Final report above.
 
 **Demo video:** https://drive.google.com/file/d/1LpOSZzUjmj0VkShZRxVjjGx1XbWRmzWr/view?usp=sharing
 
@@ -43,9 +594,9 @@ All results come from this one PC. The program writes these details to [`results
 
 ### Generated terrain
 
-![3D view of the mountains terrain](results/plots/3D%20viewer.png)
+![3D view of the mountains terrain](results/mid_milestone/3d_viewer.png)
 
-![The three terrain types](results/plots/heightmaps.png)
+![The three terrain types](results/mid_milestone/heightmaps.png)
 
 | Type | Octaves | Lowest | Highest | Average | Steepest step | Limit | Clamped columns |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -59,9 +610,9 @@ As the proposal predicted, the terrain is flatter than the full B ± A range, be
 
 ### RQ1: at what world size does the GPU become faster?
 
-![Time by world size](results/plots/time_vs_size.png)
+![Time by world size](results/mid_milestone/time_vs_size.png)
 
-![Speedup by world size](results/plots/speedup_vs_size.png)
+![Speedup by world size](results/mid_milestone/speedup_vs_size.png)
 
 Hilly terrain (4 octaves), times in milliseconds:
 
@@ -94,7 +645,7 @@ Tables for plains and mountains are in [`results/summary.md`](results/summary.md
 
 This also answers the reviewer's point on **full-height map transfer costs**.
 
-![Where the GPU's time goes](results/plots/gpu_time_breakdown.png)
+![Where the GPU's time goes](results/mid_milestone/gpu_time_breakdown.png)
 
 One GPU run has three parts: copying the 512-byte lookup table to the GPU, running the kernel, and copying the whole height array back (4 bytes per column). We time each part separately with CUDA events.
 
@@ -115,7 +666,7 @@ The host buffer is ordinary pageable memory.
 
 ### RQ2 (early result): octaves
 
-![Octaves](results/plots/octaves.png)
+![Octaves](results/mid_milestone/octaves.png)
 
 Hilly terrain, 1024 × 1024, times in milliseconds:
 
@@ -131,7 +682,7 @@ Going from 1 to 8 octaves makes the CPU about 9 times slower but adds only 0.45 
 
 ### RQ3 (early result): threads per block
 
-![Threads per block](results/plots/blocks.png)
+![Threads per block](results/mid_milestone/blocks.png)
 
 | World (hilly) | 8 × 8 (64) | 16 × 16 (256) | 32 × 16 (512) | 32 × 32 (1024) |
 |---|---:|---:|---:|---:|
